@@ -16,7 +16,7 @@ final class NetworkCapture: ObservableObject, PaywallNetworkListener, @unchecked
 
     static func prettyJSON(_ text: String?) -> String {
         guard let text, !text.isEmpty else { return "(boş)" }
-        return PaywallJSON.parse(text)?.jsonString(pretty: true) ?? text
+        return JSON.parse(text)?.pretty ?? text
     }
 
     static func describe(_ event: PaywallNetworkEvent) -> String {

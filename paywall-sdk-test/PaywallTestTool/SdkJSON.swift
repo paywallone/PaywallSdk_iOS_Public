@@ -1,88 +1,239 @@
 import Foundation
 import PaywallSDK
 
-/// Shows `SdkResponse` values as JSON, as the web SDK prints them: tokens as they are, `raw` as JSON and empty
-/// (`nil`) fields left out.
-/// Built with `Mirror`, so every public field of the SDK result types appears without extra code.
+// MARK: - JSON
+
+/// The tool's own JSON value for requests and results (the SDK's JSON type is internal in 2.0).
+/// Object keys keep the order they are given in, so results read as the web SDK prints them (`status` first).
+enum JSON {
+    case null
+    case bool(Bool)
+    case number(String)
+    case string(String)
+    case array([JSON])
+    case object([(String, JSON)])
+
+    /// An object from literal pairs; `nil` values become `null`.
+    static func obj(_ pairs: KeyValuePairs<String, (any JSONConvertible)?>) -> JSON {
+        .object(pairs.map { ($0.key, $0.value?.json ?? .null) })
+    }
+
+    /// Two-space indented text.
+    var pretty: String { render(indent: "") }
+
+    private func render(indent: String) -> String {
+        let inner = indent + "  "
+        switch self {
+        case .null:
+            return "null"
+        case let .bool(value):
+            return value ? "true" : "false"
+        case let .number(value):
+            return value
+        case let .string(value):
+            return JSON.quote(value)
+        case let .array(values):
+            if values.isEmpty { return "[]" }
+            let items = values.map { inner + $0.render(indent: inner) }
+            return "[\n" + items.joined(separator: ",\n") + "\n" + indent + "]"
+        case let .object(pairs):
+            if pairs.isEmpty { return "{}" }
+            let items = pairs.map { inner + JSON.quote($0.0) + ": " + $0.1.render(indent: inner) }
+            return "{\n" + items.joined(separator: ",\n") + "\n" + indent + "}"
+        }
+    }
+
+    private static func quote(_ text: String) -> String {
+        var result = "\""
+        for scalar in text.unicodeScalars {
+            switch scalar {
+            case "\"": result += "\\\""
+            case "\\": result += "\\\\"
+            case "\n": result += "\\n"
+            case "\r": result += "\\r"
+            case "\t": result += "\\t"
+            case _ where scalar.value < 0x20: result += String(format: "\\u%04x", scalar.value)
+            default: result.unicodeScalars.append(scalar)
+            }
+        }
+        return result + "\""
+    }
+
+    /// Parses JSON text (an HTTP body); object keys are sorted. `nil` when the text is not JSON.
+    static func parse(_ text: String) -> JSON? {
+        guard let data = text.data(using: .utf8),
+              let value = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+        else { return nil }
+        return from(value)
+    }
+
+    private static func from(_ value: Any) -> JSON {
+        switch value {
+        case let dictionary as [String: Any]:
+            return .object(dictionary.sorted { $0.key < $1.key }.map { ($0.key, from($0.value)) })
+        case let array as [Any]:
+            return .array(array.map(from))
+        case let string as String:
+            return .string(string)
+        case let number as NSNumber:
+            if CFGetTypeID(number) == CFBooleanGetTypeID() { return .bool(number.boolValue) }
+            return .number(number.stringValue)
+        default:
+            return .null
+        }
+    }
+}
+
+/// A value `JSON.obj` accepts.
+protocol JSONConvertible {
+    var json: JSON { get }
+}
+
+extension JSON: JSONConvertible {
+    var json: JSON { self }
+}
+
+extension String: JSONConvertible {
+    var json: JSON { .string(self) }
+}
+
+extension Bool: JSONConvertible {
+    var json: JSON { .bool(self) }
+}
+
+extension Int: JSONConvertible {
+    var json: JSON { .number(String(self)) }
+}
+
+extension Int64: JSONConvertible {
+    var json: JSON { .number(String(self)) }
+}
+
+extension Decimal: JSONConvertible {
+    var json: JSON { .number(NSDecimalNumber(decimal: self).stringValue) }
+}
+
+// MARK: - SDK results
+
+/// SDK results as JSON, with the field names and values the web SDK prints (`status: "otp_required"`, `kind: "BANK"`).
+/// Built by hand, so `cause` (kept out of `print` and `dump` by the SDK) can be shown for debugging.
 enum SdkJSON {
-    static func response<T>(_ response: SdkResponse<T>) -> PaywallJSON {
-        let object: [String: PaywallJSON] = [
-            "success": .bool(response.success),
-            "status": .string(response.status.wireValue),
-            "source": .string(response.source.wireValue),
-            "message": response.message.map(PaywallJSON.string) ?? .null,
-            "errorCode": response.errorCode.map(PaywallJSON.string) ?? .null,
-            "actionType": response.actionType.map { .string($0.wireValue) } ?? .null,
-            "data": response.data.map(value) ?? .null,
-            "providerMeta": response.providerMeta.map(providerMeta) ?? .null,
-            "actionHint": response.actionHint.map(PaywallJSON.string) ?? .null,
-            "field": response.field.map(PaywallJSON.string) ?? .null,
-            "nextActionHint": response.nextActionHint.map(PaywallJSON.string) ?? .null,
+    /// `cause` is for debugging only: never shown to payers.
+    static let causeKey = "cause (yalnızca hata ayıklama)"
+
+    static func step<S: SdkStep>(_ step: S) -> JSON {
+        var pairs: [(String, JSON)] = [
+            ("status", .string(step.status.wireValue)),
+            ("success", .bool(step.success)),
         ]
-        return .object(object.filter { $0.value != .null })
+        switch step.stepCase {
+        case let .otpRequired(otp):
+            pairs += [
+                ("kind", .string(otp.kind.wireValue)),
+                ("canResend", .bool(otp.canResend)),
+                ("remainingResends", otp.remainingResends.json),
+                ("lastError", otp.lastError.map { .string($0.wireValue) } ?? .null),
+            ]
+        case let .redirect3d(threeD):
+            pairs += [("url", .string(threeD.url)), ("commit", commit(threeD.commit))]
+        case let .readyToCommit(ready):
+            pairs.append(("commit", commit(ready.commit)))
+        case let .completed(result):
+            pairs.append(("result", self.result(result)))
+        case let .failed(failure):
+            pairs += [
+                ("code", .string(failure.code)),
+                ("message", .string(failure.message)),
+                ("origin", .string(failure.origin.wireValue)),
+                ("retryable", .bool(failure.retryable)),
+            ]
+            if let cause = failure.cause { pairs.append((causeKey, self.cause(cause))) }
+        case .unknown:
+            break
+        }
+        return .object(pairs)
     }
 
-    /// `raw` is JSON text in the SDK; shown as JSON, as the web SDK returns it.
-    private static func providerMeta(_ meta: ProviderMeta) -> PaywallJSON {
-        var object: [String: PaywallJSON] = [:]
-        if let httpStatus = meta.httpStatus { object["httpStatus"] = .number(String(httpStatus)) }
-        if let responseCode = meta.responseCode { object["responseCode"] = .string(responseCode) }
-        if let raw = meta.raw { object["raw"] = PaywallJSON.parse(raw) ?? .string(raw) }
-        return .object(object)
+    static func error(_ error: PaywallSdkError) -> JSON {
+        var pairs: [(String, JSON)] = [
+            ("name", .string("PaywallSdkError")),
+            ("code", .string(error.code)),
+            ("message", .string(error.message)),
+            ("origin", .string(error.origin.wireValue)),
+            ("retryable", .bool(error.retryable)),
+        ]
+        if let cause = error.cause { pairs.append((causeKey, self.cause(cause))) }
+        return .object(pairs)
     }
 
-    /// Short summary of a response: success, status, actionType and message.
-    static func normalized<T>(_ response: SdkResponse<T>) -> PaywallJSON {
+    static func account(_ account: Account) -> JSON {
         .object([
-            "success": .bool(response.success || response.status == .success),
-            "status": .string(response.status.wireValue),
-            "actionType": response.actionType.map { .string($0.wireValue) } ?? .null,
-            "message": response.message.map(PaywallJSON.string) ?? .null,
+            ("state", .string(account.state.wireValue)),
+            ("cards", .array(account.cards.map(card))),
         ])
     }
 
-    /// Keeps the first 6 and last 4 characters (the merchant's access token in request logs).
-    static func maskToken(_ token: String?) -> PaywallJSON {
-        guard let token else { return .null }
-        return .string(token.count < 8 ? "***" : String(token.prefix(6)) + "..." + String(token.suffix(4)))
+    static func commit(_ commit: CommitParams) -> JSON {
+        .obj([
+            "sessionId": commit.sessionId,
+            "masterpassPaymentId": commit.masterpassPaymentId,
+            "paymentId": commit.paymentId,
+            "uniqueCode": commit.uniqueCode,
+            "merchantUniqueCode": commit.merchantUniqueCode,
+        ])
     }
 
-    /// Reflects any SDK value into JSON; `nil` fields are left out.
-    static func value(_ any: Any) -> PaywallJSON {
-        switch any {
-        case let json as PaywallJSON: return json
-        case let meta as ProviderMeta: return providerMeta(meta)
-        case let string as String: return .string(string)
-        case let bool as Bool: return .bool(bool)
-        case let int as Int: return .number(String(int))
-        case let int as Int64: return .number(String(int))
-        case let decimal as Decimal: return .number(NSDecimalNumber(decimal: decimal).stringValue)
-        case let double as Double: return .number(String(double))
-        case let status as SdkStatus: return .string(status.wireValue)
-        case let source as SdkSource: return .string(source.wireValue)
-        case let action as SdkActionType: return .string(action.wireValue)
-        case let environment as PaywallEnvironment: return .string(environment.wireValue)
-        case let dictionary as [String: PaywallJSON]: return .object(dictionary)
-        default: break
-        }
-        let mirror = Mirror(reflecting: any)
-        switch mirror.displayStyle {
-        case .optional:
-            return mirror.children.first.map { value($0.value) } ?? .null
-        case .collection, .set:
-            return .array(mirror.children.map { value($0.value) })
-        case .struct, .class:
-            var object: [String: PaywallJSON] = [:]
-            for child in mirror.children {
-                guard let label = child.label else { continue }
-                let json = value(child.value)
-                if json != .null { object[label] = json }
-            }
-            return .object(object)
-        case .enum:
-            return .string(String(describing: any))
+    static func product(_ product: Product) -> JSON {
+        .obj([
+            "productId": product.productId,
+            "productName": product.productName,
+            "productAmount": product.productAmount,
+        ])
+    }
+
+    /// Only the fields the tool sends.
+    static func customer(_ customer: Customer) -> JSON {
+        var pairs: [(String, JSON)] = []
+        if let value = customer.fullName { pairs.append(("fullName", .string(value))) }
+        if let value = customer.phone { pairs.append(("phone", .string(value))) }
+        if let value = customer.email { pairs.append(("email", .string(value))) }
+        return .object(pairs)
+    }
+
+    private static func card(_ card: MasterpassCard) -> JSON {
+        .obj([
+            "alias": card.alias,
+            "maskedNumber": card.maskedNumber,
+            "bin": card.bin,
+            "type": card.type,
+            "isDefault": card.isDefault,
+            "isExpired": card.isExpired,
+        ])
+    }
+
+    private static func result(_ result: Any) -> JSON {
+        switch result {
+        case let added as AddedCard:
+            return .obj(["alias": added.alias, "maskedNumber": added.maskedNumber])
+        case is Void:
+            return .null
         default:
-            return .string(String(describing: any))
+            return .obj(["value": String(describing: result)])
         }
+    }
+
+    /// What Masterpass or Paywall answered underneath the error, or the error underneath an `UNEXPECTED_ERROR`.
+    /// The SDK keeps it out of `description`; its fields are read directly.
+    private static func cause(_ cause: any Error) -> JSON {
+        if let cause = cause as? ErrorCause {
+            return .obj(["code": cause.code, "message": cause.message, "httpStatus": cause.httpStatus])
+        }
+        return .obj(["type": String(reflecting: type(of: cause)), "message": cause.localizedDescription])
+    }
+
+    /// Keeps the first 6 and last 4 characters (the temp token in request logs).
+    static func maskToken(_ token: String?) -> String? {
+        guard let token else { return nil }
+        return token.count < 8 ? "***" : String(token.prefix(6)) + "..." + String(token.suffix(4))
     }
 }

@@ -1,128 +1,101 @@
 import PaywallSDK
 import SwiftUI
-import WebKit
 
-/// OTP entry with the SDK secure OTP field.
+/// The code screen of an `.otpRequired` step. Shows the step's fields as they come from the SDK; the code is entered
+/// in `PaywallRtaField` for `.rta` and in `PaywallOtpField` otherwise.
 struct OtpSheet: View {
     @ObservedObject var state: HarnessState
+    @ObservedObject var action: ActionState
     @ObservedObject var otp: PaywallSecureTextState
-    let request: OtpRequest
+    @ObservedObject var rta: PaywallSecureTextState
+    let prompt: OtpPrompt
 
-    init(state: HarnessState, request: OtpRequest) {
+    init(state: HarnessState, prompt: OtpPrompt) {
         self.state = state
+        action = prompt.action
         otp = state.otp
-        self.request = request
+        rta = state.rta
+        self.prompt = prompt
+    }
+
+    private var busy: Bool { action.loading }
+
+    private var asked: String {
+        switch prompt.kind {
+        case .bank: return "Bankanın telefonunuza gönderdiği kodu girin."
+        case .masterpass: return "Masterpass'in telefonunuza gönderdiği kodu girin."
+        case .rta: return "RTA doğrulama kodunu girin."
+        case .cvv: return "Kartın güvenlik kodu isteniyor (iOS'ta desteklenmez)."
+        }
+    }
+
+    private var lastErrorText: String? {
+        switch prompt.lastError {
+        case nil: return nil
+        case .invalidCode?: return "INVALID_CODE: Kod yanlış. Yeniden girin."
+        case .codeLocked?: return "CODE_LOCKED: Kod kapandı. Yeni kod isteyin."
+        case .tooSoon?: return "TOO_SOON: Yeni kod için biraz bekleyin; elinizdeki kod geçerli."
+        case .limitReached?: return "LIMIT_REACHED: Yeniden gönderme hakkı bitti; elinizdeki kod geçerli."
+        }
     }
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 16) {
-                Text(request.message).font(.subheadline).foregroundStyle(.secondary)
-                SecureFieldFrame(label: "Doğrulama kodu", info: "\(otp.digitCount) hane") {
-                    PaywallSecureTextFieldView(state: otp, placeholder: "6 haneli kod", configure: plainSecureField)
-                }
-                if let message = state.otpResendMessage {
-                    Text(message)
-                        .font(.footnote)
-                        .foregroundStyle(message.contains("gönderilemedi") || message.contains("hata") ? .red : .secondary)
-                }
-                Button { state.submitOtp() } label: {
-                    VStack(spacing: 2) {
-                        Text("PaywallSdk.providers.masterpass.verifyOtp").font(.system(.subheadline, design: .monospaced).weight(.semibold))
-                        Text("Kodu doğrular").font(.caption).opacity(0.85)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text(asked).font(.subheadline)
+                    if let lastErrorText {
+                        Label(lastErrorText, systemImage: StatusKind.failed.icon).font(.footnote).foregroundStyle(.red)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 40)
-                }
-                .buttonStyle(PaywallButtonStyle())
-                .disabled(otp.digitCount == 0)
-                Button { state.resendOtp() } label: {
-                    HStack(spacing: 6) {
-                        if state.otpResendLoading { ProgressView().controlSize(.small) }
-                        Text("PaywallSdk.providers.masterpass.resendOtp").font(.system(.footnote, design: .monospaced))
+                    Text("canResend: \(String(prompt.canResend)) · remainingResends: \(prompt.remainingResends) · lastError: "
+                        + (prompt.lastError?.wireValue ?? "nil"))
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    if prompt.kind == .rta {
+                        SecureFieldFrame(label: "RTA kodu (PaywallRtaField)", info: "\(rta.digitCount) hane") {
+                            PaywallSecureTextFieldView(state: rta, placeholder: "RTA kodu", configure: plainSecureField)
+                        }
+                    } else {
+                        SecureFieldFrame(label: "Kod (PaywallOtpField)", info: "\(otp.digitCount) hane") {
+                            PaywallSecureTextFieldView(state: otp, placeholder: "6 haneli kod", configure: plainSecureField)
+                        }
                     }
-                    .frame(maxWidth: .infinity)
+                    Hint(text: "Eksik kod da gönderilebilir: SDK onu Masterpass'e göndermeden INVALID_CODE ile döner.")
+                    sheetButton("step.submit(code)", busy ? "Gönderiliyor…" : "Kodu gönderir, dönen adıma geçer", enabled: !busy) {
+                        state.submitCode()
+                    }
+                    sheetButton(
+                        "step.resend()",
+                        prompt.canResend ? "Yeni kod ister" : "Bu adımda yeniden gönderilemez",
+                        enabled: !busy && prompt.canResend
+                    ) { state.resendCode() }
                 }
-                .disabled(state.otpResendLoading)
-                Spacer()
+                .padding()
             }
-            .padding()
-            .navigationTitle(request.title)
+            .navigationTitle("Kod adımı · \(prompt.kind.wireValue)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Vazgeç") { state.cancelOtp() }
+                    Button("Kapat") { state.cancelCode() }.disabled(busy)
                 }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
+        .interactiveDismissDisabled()
     }
-}
 
-/// 3D Secure page in a plain `WKWebView`. Masterpass' `MPWebView` is not used: it rewrites the URL with its own
-/// `mobileReturnUrl`, while Paywall already appended its return URL.
-struct ThreeDSheet: View {
-    let request: ThreeDRequest
-    let onFinished: (String, String) -> Void
-    @State private var currentUrl = ""
-
-    var body: some View {
-        NavigationStack {
-            ThreeDWebView(request: request, currentUrl: $currentUrl, onFinished: onFinished)
-                .navigationTitle(currentUrl)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .navigationBarTrailing) {
-                        Button("Kapat") { onFinished("3D: kullanıcı kapattı", currentUrl) }
-                    }
+    private func sheetButton(_ function: String, _ label: String, enabled: Bool, _ perform: @escaping () -> Void) -> some View {
+        Button(action: perform) {
+            HStack(spacing: 10) {
+                if busy { ProgressView().controlSize(.small).tint(Theme.onPrimary) }
+                VStack(spacing: 2) {
+                    Text(function).font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                    Text(label).font(.caption).opacity(0.85)
                 }
-        }
-    }
-}
-
-private struct ThreeDWebView: UIViewRepresentable {
-    let request: ThreeDRequest
-    @Binding var currentUrl: String
-    let onFinished: (String, String) -> Void
-
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
-
-    func makeUIView(context: Context) -> WKWebView {
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
-        let webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.navigationDelegate = context.coordinator
-        webView.load(URLRequest(url: request.url))
-        return webView
-    }
-
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
-
-    final class Coordinator: NSObject, WKNavigationDelegate {
-        private let parent: ThreeDWebView
-        private var finished = false
-
-        init(_ parent: ThreeDWebView) { self.parent = parent }
-
-        func webView(
-            _ webView: WKWebView,
-            decidePolicyFor navigationAction: WKNavigationAction,
-            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
-        ) {
-            let url = navigationAction.request.url?.absoluteString ?? ""
-            parent.currentUrl = url
-            if !finished, let success = parent.request.successUrl, !success.isEmpty, url.hasPrefix(success) {
-                finished = true
-                parent.onFinished("3D: successUrl'e dönüldü", url)
-                decisionHandler(.cancel)
-                return
             }
-            if !finished, let fail = parent.request.failUrl, !fail.isEmpty, url.hasPrefix(fail) {
-                finished = true
-                parent.onFinished("3D: failUrl'e dönüldü", url)
-                decisionHandler(.cancel)
-                return
-            }
-            decisionHandler(.allow)
+            .frame(maxWidth: .infinity, minHeight: 40)
         }
+        .buttonStyle(PaywallButtonStyle())
+        .disabled(!enabled)
     }
 }

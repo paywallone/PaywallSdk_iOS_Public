@@ -28,21 +28,60 @@ enum Theme {
     }
 }
 
-/// Filled button (primary) or tonal button (secondary actions).
+/// Filled purple button. `compact` for the small buttons inside a section (copy, redirect, add row).
 struct PaywallButtonStyle: ButtonStyle {
-    var prominent = true
+    var compact = false
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .foregroundStyle(prominent ? Theme.onPrimary : Theme.onPrimaryContainer)
-            .background(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .fill(prominent ? Theme.primary : Theme.primaryContainer)
-            )
+            .padding(.horizontal, compact ? 12 : 14)
+            .padding(.vertical, compact ? 6 : 8)
+            .foregroundStyle(Theme.onPrimary)
+            .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Theme.primary))
             .opacity(isEnabled ? (configuration.isPressed ? 0.8 : 1) : 0.38)
+    }
+}
+
+/// Small purple button for secondary actions inside a section.
+struct CompactButton: View {
+    let title: String
+    var systemImage: String?
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Group {
+                if let systemImage {
+                    Label(title, systemImage: systemImage)
+                } else {
+                    Text(title)
+                }
+            }
+            .font(.subheadline.weight(.semibold))
+            .lineLimit(1)
+            .frame(minHeight: 30)
+        }
+        .buttonStyle(PaywallButtonStyle(compact: true))
+    }
+}
+
+/// Copies `text`; the title briefly turns into "Kopyalandı".
+struct CopyButton: View {
+    let title: String
+    let text: String
+    @State private var copied = false
+
+    var body: some View {
+        CompactButton(title: copied ? "Kopyalandı" : title, systemImage: copied ? "checkmark" : "doc.on.doc") {
+            UIPasteboard.general.string = text
+            copied = true
+        }
+        .task(id: copied) {
+            guard copied else { return }
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            copied = false
+        }
     }
 }
 
@@ -56,7 +95,7 @@ struct FormSection<Content: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(title.uppercased())
+            Text(title.uppercased(with: Locale(identifier: "tr_TR")))
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 16)
@@ -113,19 +152,28 @@ struct DetailDisclosure<Content: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Button { withAnimation(.easeInOut(duration: 0.2)) { open.toggle() } } label: {
-                HStack(spacing: 4) {
-                    Text(title)
-                    Chevron(open: open)
-                    Spacer()
-                }
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+            DisclosureToggle(title: title, open: $open)
             if open { content }
         }
+    }
+}
+
+/// The header of a disclosure: title and chevron.
+struct DisclosureToggle: View {
+    let title: String
+    @Binding var open: Bool
+
+    var body: some View {
+        Button { withAnimation(.easeInOut(duration: 0.2)) { open.toggle() } } label: {
+            HStack(spacing: 4) {
+                Text(title)
+                Chevron(open: open)
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -145,6 +193,37 @@ struct Hint: View {
 
     var body: some View {
         Text(text).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// Tinted box for a step that waits on the merchant (redirect_3d, ready_to_commit).
+struct Callout<Content: View>: View {
+    let title: String
+    let systemImage: String
+    let kind: StatusKind
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(title, systemImage: systemImage)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(kind.color)
+            content
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(kind.color.opacity(0.1)))
+    }
+}
+
+/// Radio mark for single-choice rows.
+struct RadioMark: View {
+    let selected: Bool
+
+    var body: some View {
+        Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+            .font(.title3)
+            .foregroundStyle(selected ? Theme.primary : Color.secondary)
     }
 }
 
@@ -168,11 +247,40 @@ struct Field: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(label).font(.caption).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8)
             TextField(placeholder ?? label, text: $text)
                 .keyboardType(keyboard)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+                .inputBackground()
+        }
+    }
+}
+
+/// Labelled monospaced field with a "Yapıştır" button (temp token, intent ID).
+struct PasteField: View {
+    let label: String
+    @Binding var text: String
+    let placeholder: String
+    var multiline = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(label).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    if let value = UIPasteboard.general.string { text = value.trimmingCharacters(in: .whitespacesAndNewlines) }
+                } label: {
+                    Label("Yapıştır", systemImage: "doc.on.clipboard").font(.caption)
+                }
+            }
+            TextField(placeholder, text: $text, axis: .vertical)
+                .lineLimit(multiline ? 1...3 : 1...1)
+                .font(.system(.footnote, design: .monospaced))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .padding(.vertical, 10)
                 .inputBackground()
         }
     }
@@ -218,6 +326,14 @@ struct Mono: View {
 enum StatusKind {
     case success, action, failed, idle
 
+    init(_ tone: Tone) {
+        switch tone {
+        case .success: self = .success
+        case .action: self = .action
+        case .error: self = .failed
+        }
+    }
+
     var color: Color {
         switch self {
         case .success: return .green
@@ -239,13 +355,12 @@ enum StatusKind {
 
 extension ActionState {
     var kind: StatusKind {
-        if success { return .success }
-        if actionRequired { return .action }
+        if let outcome { return StatusKind(outcome.tone) }
         if error != nil { return .failed }
         return .idle
     }
 
-    var hasResult: Bool { response != nil || error != nil }
+    var hasResult: Bool { outcome != nil || error != nil }
 }
 
 struct StatusPill: View {
@@ -256,6 +371,8 @@ struct StatusPill: View {
         Label(text, systemImage: kind.icon)
             .font(.caption.weight(.semibold))
             .foregroundStyle(kind.color)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(Capsule().fill(kind.color.opacity(0.14)))
@@ -266,13 +383,7 @@ struct StatusPill: View {
 struct GuidanceBox: View {
     let guidance: Guidance
 
-    private var kind: StatusKind {
-        switch guidance.tone {
-        case .success: return .success
-        case .action: return .action
-        case .error: return .failed
-        }
-    }
+    private var kind: StatusKind { StatusKind(guidance.tone) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -302,72 +413,68 @@ struct GuidanceBox: View {
 
 // MARK: - Actions
 
-/// Full-width button showing the SDK function it calls, and below it the result of the last call.
+/// Full-width purple button showing the SDK function it calls, and below it the result of the last call.
 struct ActionRow: View {
-    /// SDK call, e.g. `providers.masterpass.getCardList()`.
+    /// SDK call, e.g. `sdk.masterpass.getAccount()`.
     let function: String
     /// What it does, in plain words.
     let label: String
     @ObservedObject var action: ActionState
     var enabled = true
-    var prominent = true
     let perform: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Button(action: perform) {
                 HStack(spacing: 10) {
-                    if action.loading { ProgressView().controlSize(.small) }
+                    if action.loading { ProgressView().controlSize(.small).tint(Theme.onPrimary) }
                     VStack(spacing: 2) {
                         Text(function)
                             .font(.system(.subheadline, design: .monospaced).weight(.semibold))
                             .lineLimit(2)
                             .minimumScaleFactor(0.6)
                             .multilineTextAlignment(.center)
-                        Text(label).font(.caption).opacity(0.85)
+                        Text(action.loading ? "Bekleniyor…" : label).font(.caption).opacity(0.85)
                     }
                 }
                 .frame(maxWidth: .infinity, minHeight: 40)
             }
-            .modifier(ActionButtonStyle(prominent: prominent))
+            .buttonStyle(PaywallButtonStyle())
             .disabled(!enabled || action.loading)
             ResultView(action: action)
         }
     }
 }
 
-private struct ActionButtonStyle: ViewModifier {
-    let prominent: Bool
-
-    func body(content: Content) -> some View {
-        content.buttonStyle(PaywallButtonStyle(prominent: prominent))
-    }
-}
-
-/// Guidance (or plain error) + collapsible merchant code and raw response.
+/// Status badge, tool check message, "Ne yapılmalı?", and the merchant code and result JSON toggles.
 struct ResultView: View {
     @ObservedObject var action: ActionState
 
     var body: some View {
         if action.hasResult {
             VStack(alignment: .leading, spacing: 8) {
-                if let guidance = action.guidance {
-                    GuidanceBox(guidance: guidance)
-                } else if let error = action.error {
+                if let outcome = action.outcome {
+                    StatusPill(text: outcome.label, kind: StatusKind(outcome.tone))
+                } else if action.error != nil {
+                    StatusPill(text: "Araç kontrolü", kind: .failed)
+                }
+                if let error = action.error {
                     Label(error, systemImage: StatusKind.failed.icon).font(.footnote).foregroundStyle(.red)
                 }
-                if action.code != nil || action.response != nil {
-                    DetailDisclosure(title: "Kod ve ham cevap") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            if let code = action.code {
-                                Text("Merchant kodu").font(.caption.weight(.semibold))
-                                Mono(text: code)
-                            }
-                            if let response = action.response {
-                                Text("SdkResponse").font(.caption.weight(.semibold))
-                                Mono(text: response.jsonString(pretty: true))
-                            }
-                        }
+                if let outcome = action.outcome {
+                    GuidanceBox(guidance: outcome.guidance)
+                }
+                if action.code != nil || action.outcome != nil {
+                    HStack(spacing: 16) {
+                        if action.code != nil { DisclosureToggle(title: "Merchant kodu", open: $action.showCode) }
+                        if action.outcome != nil { DisclosureToggle(title: "Sonuç JSON", open: $action.showResult) }
+                        Spacer()
+                    }
+                    if action.showCode, let code = action.code {
+                        Mono(text: code)
+                    }
+                    if action.showResult, let outcome = action.outcome {
+                        Mono(text: outcome.json.pretty)
                     }
                 }
             }

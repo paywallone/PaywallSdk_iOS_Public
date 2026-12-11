@@ -1,696 +1,572 @@
 import Foundation
 import PaywallSDK
 import SwiftUI
+import UIKit
 
-/// One button's state.
+/// Loading state, last result and merchant code of one action button.
 final class ActionState: ObservableObject {
     @Published var loading = false
-    @Published var success = false
+    @Published var outcome: Outcome?
+    /// A check of the test tool itself, made before the SDK is called.
     @Published var error: String?
-    @Published var response: PaywallJSON?
-    @Published var status: SdkStatus?
-    @Published var guidance: Guidance?
     @Published var code: String?
-
-    var actionRequired: Bool { status == .actionRequired }
+    @Published var showCode = false
+    @Published var showResult = false
 
     func start() {
         loading = true
-        success = false
+        outcome = nil
         error = nil
-        response = nil
-        status = nil
-        guidance = nil
     }
 
     func reset() {
         start()
         loading = false
         code = nil
+        showCode = false
+        showResult = false
     }
 }
 
-struct CardRow: Identifiable, Hashable {
-    let alias: String
-    let masked: String
-    let bin: String
-    let isDefault: Bool
-    let uniqueCardNumber: String?
+/// What `pay` is called with.
+enum PaySource: String, CaseIterable, Identifiable {
+    case saved, new, save
 
-    var id: String { alias }
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .saved: return "Kayıtlı kart"
+        case .new: return "Yeni kart"
+        case .save: return "Yeni kart, kaydederek"
+        }
+    }
 }
 
-final class ProductRow: ObservableObject, Identifiable {
+/// One product of the order details, as typed; the amount is checked when `pay` is called.
+struct ProductInput: Identifiable {
     let id = UUID()
-    @Published var code: String
-    @Published var name: String
-    @Published var quantity: String
-    @Published var price: String
-    @Published var vatRate: String
-
-    init(_ code: String, _ name: String, _ quantity: String, _ price: String, _ vatRate: String) {
-        self.code = code
-        self.name = name
-        self.quantity = quantity
-        self.price = price
-        self.vatRate = vatRate
-    }
-
-    /// Price × quantity; VAT is shown but not added.
-    var total: Decimal {
-        let price = Decimal(string: price.replacingOccurrences(of: ",", with: ".")) ?? 0
-        let quantity = Decimal(string: quantity) ?? 0
-        return price * quantity
-    }
+    var productId: String
+    var productName: String
+    var productAmount: String
 }
 
-/// One SDK call in the "Akış" tab.
+/// One SDK call in the "Akış" tab: merchant code, parameters and result. The HTTP requests it caused are the
+/// network events between `startedAt` and `endedAt`.
 struct FlowStep: Identifiable {
     let id = UUID()
     let startedAt: Date
     let endedAt: Date
     let actionName: String
     var code: String?
-    var request: PaywallJSON?
-    var response: PaywallJSON?
-    var normalized: PaywallJSON?
-    var guidance: Guidance?
-    var error: String?
+    var request: JSON?
+    var outcome: Outcome?
+    var note: String?
 }
 
-struct OtpRequest: Identifiable {
-    let id = UUID()
-    let title: String
-    let message: String
-    let pendingAction: String
+// MARK: - Steps
+
+/// The cases of `PaymentStep` and `AccountStep`, so one code sheet, one result view and one JSON view serve both.
+enum StepCase<Next: Sendable> {
+    case otpRequired(OtpRequiredStep<Next>)
+    case redirect3d(Redirect3dStep)
+    case readyToCommit(ReadyToCommitStep)
+    case completed(Any)
+    case failed(FailedStep)
+    /// A case added in a later SDK version.
+    case unknown
 }
 
-struct ThreeDRequest: Identifiable {
-    let id = UUID()
-    let url: URL
-    let successUrl: String?
-    let failUrl: String?
+/// A step of `pay` or of an account function.
+protocol SdkStep: Sendable {
+    var status: StepStatus { get }
+    var success: Bool { get }
+    var stepCase: StepCase<Self> { get }
 }
+
+extension PaymentStep: SdkStep {
+    var stepCase: StepCase<PaymentStep> {
+        switch self {
+        case let .otpRequired(step): return .otpRequired(step)
+        case let .redirect3d(step): return .redirect3d(step)
+        case let .readyToCommit(step): return .readyToCommit(step)
+        case let .failed(step): return .failed(step)
+        @unknown default: return .unknown
+        }
+    }
+}
+
+extension AccountStep: SdkStep {
+    var stepCase: StepCase<AccountStep<Result>> {
+        switch self {
+        case let .otpRequired(step): return .otpRequired(step)
+        case let .completed(result): return .completed(result)
+        case let .failed(step): return .failed(step)
+        @unknown default: return .unknown
+        }
+    }
+}
+
+/// A code step waiting for the payer: its fields, the button whose flow asked for it, and how to go on.
+struct OtpPrompt: Identifiable {
+    let id: UUID
+    let kind: OtpKind
+    let canResend: Bool
+    let remainingResends: Int
+    let lastError: OtpError?
+    /// The button that started the flow; the step's result shows under it.
+    let action: ActionState
+    /// `step.submit(code)`, then the step it returns is followed. The `Int` is the digit count, for the log.
+    let submit: @MainActor (OtpInput, Int) async -> Void
+    /// `step.resend()`, then the step it returns is followed.
+    let resend: @MainActor () async -> Void
+}
+
+// MARK: - State
 
 /// Form fields kept between launches (UserDefaults).
-/// Card number, CVV and OTP are never saved: they live only in the SDK secure fields.
+/// Card number, CVV and codes are never saved: they live only in the SDK secure fields.
 enum SavedField: String, CaseIterable {
-    case accessToken, includeMasterpassSession, userPhone, userId, paymentAmount, successUrl, failUrl
-    case customerFullName, customerPhone, customerEmail, customerIdentityNumber
-    case cardHolderName, expiryMonth, expiryYear, cardAlias, saveCardOnPayment
+    case language, tempToken, selectedAlias
+    case holderName, expMonth, expYear, cardAlias
+    case intentId, paySource, successUrl, failUrl, products, customerName, customerEmail, customerPhone
 
-    static let suiteName = "test-tool-fields"
+    /// A new suite for 2.0, so 1.x values (other defaults, other URLs) do not come back.
+    static let suiteName = "test-tool-fields-v2"
 }
 
-/// All state and actions of the sample app.
+/// State and actions behind the "Test" tab. Things to know:
+/// - card number, CVV and codes come from the Paywall secure fields (the SDK accepts nothing else);
+/// - the tool does not check card fields itself, so the SDK's own checks (INVALID_CARD_NUMBER...) can be tried;
+/// - a code step opens the code sheet; the sheet calls submit / resend on that step and follows the step it returns.
 @MainActor
 final class HarnessState: ObservableObject {
+    /// example.com is reserved for examples; after 3D the bank sends the payer there.
+    private static let returnUrl = "https://example.com/odeme-sonuc?result="
+    private static let defaultProducts = [ProductInput(productId: "P1", productName: "Test ürün", productAmount: "10")]
+
     private let defaults = UserDefaults(suiteName: SavedField.suiteName) ?? .standard
 
     // Secure inputs (SDK components). Created once so values survive tab switches.
     let cardNumber = PaywallCardNumberState()
     let cvv = PaywallSecureTextState(kind: .cvv)
     let otp = PaywallSecureTextState(kind: .otp)
+    let rta = PaywallSecureTextState(kind: .rta)
     let terms = PaywallTermsState(titleText: "Masterpass kullanım koşullarını kabul ediyorum (kart kaydı için zorunlu)")
 
-    // ========== CONFIGURATION ==========
+    // ========== A) CREATE ==========
+    /// Not saved: every launch starts on DEV.
     @Published var environment: PaywallEnvironment = .dev
-    @Published var accessToken: String { didSet { save(.accessToken, accessToken) } }
-    @Published var includeMasterpassSession: Bool { didSet { save(.includeMasterpassSession, includeMasterpassSession) } }
+    @Published var language: PaywallLanguage { didSet { save(.language, language.rawValue) } }
+    @Published var tempToken: String { didSet { save(.tempToken, tempToken) } }
+    @Published private(set) var sdk: (any PaywallSdkInstance)?
+    let create = ActionState()
 
-    // ========== ACCOUNT ==========
-    @Published var userPhone: String { didSet { save(.userPhone, userPhone) } }
-    @Published var userId: String { didSet { save(.userId, userId) } }
+    // ========== B) ACCOUNT ==========
+    let getAccount = ActionState()
+    let link = ActionState()
+    let addCard = ActionState()
+    let removeCard = ActionState()
+    @Published private(set) var accountState: AccountState?
+    @Published private(set) var cards: [MasterpassCard] = []
+    /// Used by `pay` with `.saved(alias:)`.
+    @Published var selectedAlias: String { didSet { save(.selectedAlias, selectedAlias) } }
+    @Published var cardToRemove: MasterpassCard?
 
-    // ========== PAYMENT ==========
-    @Published var paymentAmount: String { didSet { save(.paymentAmount, paymentAmount) } }
+    // ========== NEW CARD ==========
+    @Published var holderName: String { didSet { save(.holderName, holderName) } }
+    @Published var expMonth: String { didSet { save(.expMonth, expMonth) } }
+    @Published var expYear: String { didSet { save(.expYear, expYear) } }
+    @Published var cardAlias: String { didSet { save(.cardAlias, cardAlias) } }
+
+    // ========== C) PAYMENT ==========
+    let pay = ActionState()
+    @Published var intentId: String { didSet { save(.intentId, intentId) } }
+    @Published var paySource: PaySource { didSet { save(.paySource, paySource.rawValue) } }
     @Published var successUrl: String { didSet { save(.successUrl, successUrl) } }
     @Published var failUrl: String { didSet { save(.failUrl, failUrl) } }
-    @Published var customerFullName: String { didSet { save(.customerFullName, customerFullName) } }
-    @Published var customerPhone: String { didSet { save(.customerPhone, customerPhone) } }
+    @Published var products: [ProductInput] { didSet { saveProducts() } }
+    @Published var customerName: String { didSet { save(.customerName, customerName) } }
     @Published var customerEmail: String { didSet { save(.customerEmail, customerEmail) } }
-    @Published var customerIdentityNumber: String { didSet { save(.customerIdentityNumber, customerIdentityNumber) } }
-    @Published var cardHolderName: String { didSet { save(.cardHolderName, cardHolderName) } }
-    @Published var expiryMonth: String { didSet { save(.expiryMonth, expiryMonth) } }
-    @Published var expiryYear: String { didSet { save(.expiryYear, expiryYear) } }
-    @Published var cardAlias: String { didSet { save(.cardAlias, cardAlias) } }
-    @Published var saveCardOnPayment: Bool { didSet { save(.saveCardOnPayment, saveCardOnPayment) } }
-    @Published var products: [ProductRow] = [ProductRow("TEST-PRODUCT-001", "Test Product", "1", "100", "0")]
-    let trackingCode = "TRACK-\(Int(Date().timeIntervalSince1970 * 1000))"
+    @Published var customerPhone: String { didSet { save(.customerPhone, customerPhone) } }
+    @Published private(set) var threeD: Redirect3dStep?
+    /// The commit values of the last `ready_to_commit`; the server commits with them.
+    @Published private(set) var readyToCommit: CommitParams?
 
-    // ========== ACTION STATES ==========
-    let sdkInit = ActionState()
-    let providerInit = ActionState()
-    let cardList = ActionState()
-    let merchantLink = ActionState()
-    let cardDelete = ActionState()
-    let addCard = ActionState()
-    let registeredPayment = ActionState()
-    let manualPayment = ActionState()
-    let otpVerify = ActionState()
-
-    @Published var sessionId: String?
-    @Published var cards: [CardRow] = []
-    @Published var cardToDelete: CardRow?
-    @Published var linkedState = false
-    @Published var selectedCardAlias: String?
-
-    // ========== OTP ==========
-    @Published var otpRequest: OtpRequest?
-    @Published var otpResendMessage: String?
-    @Published var otpResendLoading = false
-    private var awaitingOtp = false
-    private var pendingAction: String?
-
-    // ========== 3D ==========
-    @Published var threeD: ThreeDRequest?
-    @Published var threeDOpen: ThreeDRequest?
+    // ========== CODE STEPS ==========
+    @Published var otpPrompt: OtpPrompt?
 
     // ========== DEBUG ==========
-    @Published var logs: [FlowStep] = []
+    @Published private(set) var logs: [FlowStep] = []
 
     private var tasks: [Task<Void, Never>] = []
 
     init() {
         let defaults = self.defaults
         func text(_ field: SavedField, _ fallback: String) -> String { defaults.string(forKey: field.rawValue) ?? fallback }
-        func flag(_ field: SavedField, _ fallback: Bool) -> Bool {
-            defaults.object(forKey: field.rawValue) == nil ? fallback : defaults.bool(forKey: field.rawValue)
-        }
-        accessToken = text(.accessToken, "")
-        includeMasterpassSession = flag(.includeMasterpassSession, true)
-        userPhone = text(.userPhone, "")
-        userId = text(.userId, "")
-        paymentAmount = text(.paymentAmount, "100")
-        successUrl = text(.successUrl, "https://merchant.com/success")
-        failUrl = text(.failUrl, "https://merchant.com/fail")
-        customerFullName = text(.customerFullName, "Test User")
-        customerPhone = text(.customerPhone, "")
-        customerEmail = text(.customerEmail, "test@example.com")
-        customerIdentityNumber = text(.customerIdentityNumber, "12345678901")
-        cardHolderName = text(.cardHolderName, "")
-        expiryMonth = text(.expiryMonth, "12")
-        expiryYear = text(.expiryYear, "26")
+        language = PaywallLanguage(rawValue: text(.language, "")) ?? .tr
+        tempToken = text(.tempToken, "")
+        selectedAlias = text(.selectedAlias, "")
+        holderName = text(.holderName, "")
+        expMonth = text(.expMonth, "12")
+        expYear = text(.expYear, "2030")
         cardAlias = text(.cardAlias, "")
-        saveCardOnPayment = flag(.saveCardOnPayment, false)
+        intentId = text(.intentId, "")
+        paySource = PaySource(rawValue: text(.paySource, "")) ?? .saved
+        successUrl = text(.successUrl, Self.returnUrl + "success")
+        failUrl = text(.failUrl, Self.returnUrl + "fail")
+        products = Self.loadProducts(defaults) ?? Self.defaultProducts
+        customerName = text(.customerName, "")
+        customerEmail = text(.customerEmail, "")
+        customerPhone = text(.customerPhone, "")
     }
 
-    private func save(_ field: SavedField, _ value: Any) { defaults.set(value, forKey: field.rawValue) }
-
-    var allActions: [ActionState] {
-        [sdkInit, providerInit, cardList, merchantLink, cardDelete, addCard, registeredPayment, manualPayment, otpVerify]
-    }
-
-    var selectedCard: CardRow? { cards.first { $0.alias == selectedCardAlias } }
-
-    /// True when the Masterpass provider is initialized and a session exists.
-    var isProviderAndSessionReady: Bool { providerInit.success && sessionId != nil }
-
-    var productTotal: Decimal { products.reduce(0) { $0 + $1.total } }
-
-    var currentState: PaywallJSON {
-        .object([
-            "currentToken": SdkJSON.maskToken(accessToken.isEmpty ? nil : accessToken),
-            "sessionId": sessionId.map(PaywallJSON.string) ?? .null,
-            "providerInitialized": .bool(providerInit.success),
-            "linkedState": .bool(linkedState),
-            "cardCount": .number(String(cards.count)),
-            "environment": .string(environment.wireValue),
-            "userId": userId.isEmpty ? .null : .string(userId),
-            "userPhone": userPhone.isEmpty ? .null : .string(userPhone),
-            "awaitingOtp": .bool(awaitingOtp),
-            "pendingAction": pendingAction.map(PaywallJSON.string) ?? .null,
+    var currentState: JSON {
+        .obj([
+            "sdkReady": sdk != nil,
+            "environment": environment.wireValue,
+            "language": language.wireValue,
+            "tempToken": SdkJSON.maskToken(tempToken.nonBlank),
+            "accountState": accountState?.wireValue,
+            "cardCount": cards.count,
+            "selectedAlias": selectedAlias.nonBlank,
+            "intentId": intentId.nonBlank,
+            "pendingCode": otpPrompt?.kind.wireValue,
+            "redirect3dUrl": threeD?.url,
+            "commit": (readyToCommit ?? threeD?.commit).map(SdkJSON.commit),
         ])
     }
 
-    /// "Yenile": starts the flow over. Running calls are stopped; statuses, session, cards,
-    /// OTP / 3D steps, logs and the secure fields are cleared. Saved form fields stay unless `clearSavedFields` is set.
-    /// The SDK state is replaced on the next "Init Paywall SDK".
+    /// "Yenile": starts over. Running calls are stopped; the SDK instance, account, cards, steps, logs and the secure
+    /// fields are cleared. Saved form fields stay unless `clearSavedFields` is set. Card number and CVV are never
+    /// saved (they live only in the secure fields).
     func refresh(clearSavedFields: Bool) {
         tasks.forEach { $0.cancel() }
         tasks.removeAll()
-        allActions.forEach { $0.reset() }
-        sessionId = nil
+        [create, getAccount, link, addCard, removeCard, pay].forEach { $0.reset() }
+        sdk = nil
+        accountState = nil
         cards = []
-        cardToDelete = nil
-        linkedState = false
-        selectedCardAlias = nil
-        otpRequest = nil
-        otpResendMessage = nil
-        otpResendLoading = false
-        awaitingOtp = false
-        pendingAction = nil
+        cardToRemove = nil
         threeD = nil
-        threeDOpen = nil
+        readyToCommit = nil
+        otpPrompt = nil
         logs = []
         cardNumber.clear()
         cvv.clear()
         otp.clear()
-        if clearSavedFields {
-            SavedField.allCases.forEach { defaults.removeObject(forKey: $0.rawValue) }
-            environment = .dev
-            accessToken = ""
-            includeMasterpassSession = true
-            userPhone = ""
-            userId = ""
-            paymentAmount = "100"
-            successUrl = "https://merchant.com/success"
-            failUrl = "https://merchant.com/fail"
-            customerFullName = "Test User"
-            customerPhone = ""
-            customerEmail = "test@example.com"
-            customerIdentityNumber = "12345678901"
-            cardHolderName = ""
-            expiryMonth = "12"
-            expiryYear = "26"
-            cardAlias = ""
-            saveCardOnPayment = false
-            products = [ProductRow("TEST-PRODUCT-001", "Test Product", "1", "100", "0")]
+        rta.clear()
+        guard clearSavedFields else { return }
+        environment = .dev
+        language = .tr
+        tempToken = ""
+        selectedAlias = ""
+        holderName = ""
+        expMonth = "12"
+        expYear = "2030"
+        cardAlias = ""
+        intentId = ""
+        paySource = .saved
+        successUrl = Self.returnUrl + "success"
+        failUrl = Self.returnUrl + "fail"
+        products = Self.defaultProducts
+        customerName = ""
+        customerEmail = ""
+        customerPhone = ""
+        // The assignments above saved the defaults again; remove them so nothing is left on the device.
+        SavedField.allCases.forEach { defaults.removeObject(forKey: $0.rawValue) }
+    }
+
+    // ========== A) CREATE ==========
+
+    func createSdk() {
+        let token = tempToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if token.isEmpty {
+            toolError(create, "Temp token gerekli")
+            return
+        }
+        let environment = environment
+        let language = language
+        let request = JSON.obj([
+            "environment": environment.wireValue,
+            "token": SdkJSON.maskToken(token),
+            "language": language.wireValue,
+        ])
+        launch(create) { [self] in
+            // A new instance replaces the old one and everything read with it.
+            sdk = nil
+            accountState = nil
+            cards = []
+            let instance = await record(
+                create,
+                "PaywallSdk.create",
+                CodeSamples.create(environment, language),
+                request,
+                { _ in Outcomes.created() }
+            ) { try await PaywallSdk.create(environment: environment, token: token, language: language) }
+            guard let instance else { return }
+            sdk = instance
+            await readAccount(instance)
         }
     }
 
-    // ========== A) SDK / SESSION CONTROL PANEL ==========
+    // ========== B) ACCOUNT AND CARDS ==========
 
-    func initPaywallSdk() {
-        if accessToken.trimmingCharacters(in: .whitespaces).isEmpty {
-            sdkInit.error = "Token is required"
-            return
-        }
-        launch(sdkInit) { [self] in
-            let environment = self.environment
-            let token = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
-            let includeSession = includeMasterpassSession
-            let response = await record(
-                sdkInit,
-                "PaywallSdk.initPaywallSdk",
-                CodeSamples.initPaywallSdk(environment, includeSession),
-                .object([
-                    "environment": .string(environment.wireValue),
-                    "includeMasterpassSession": .bool(includeSession),
-                    "token": SdkJSON.maskToken(token),
-                ])
-            ) { await PaywallSdk.initPaywallSdk(environment: environment, token: token, includeMasterpassSession: includeSession) }
+    func refreshAccount() {
+        guard let sdk else { return }
+        launch(getAccount) { [self] in await readAccount(sdk) }
+    }
 
-            if response.success, let data = response.data, data.sdkInitialized {
-                sdkInit.success = true
-                if data.hasMasterpassSession, let masterpass = data.body?.masterpass {
-                    // Session info comes from the token; fill the form.
-                    sessionId = masterpass.sessionId
-                    if let value = masterpass.userId { userId = value }
-                    if let value = masterpass.userPhone { userPhone = value }
-                    // The provider is initialized automatically right after InitPaywallSdk.
-                    await runProviderInit(auto: true)
-                }
-            } else {
-                sdkInit.error = response.message ?? "SDK initialization failed"
+    private func readAccount(_ sdk: any PaywallSdkInstance) async {
+        getAccount.start()
+        defer { getAccount.loading = false }
+        let account = await record(
+            getAccount,
+            "sdk.masterpass.getAccount()",
+            CodeSamples.getAccount(),
+            .obj([:]),
+            { Outcomes.account($0) }
+        ) { try await sdk.masterpass.getAccount() }
+        guard let account else { return }
+        accountState = account.state
+        cards = account.cards
+        if !cards.contains(where: { $0.alias == selectedAlias }) { selectedAlias = cards.first?.alias ?? "" }
+    }
+
+    func linkAccount() {
+        guard let sdk else { return }
+        launch(link) { [self] in
+            let step = await record(link, "sdk.masterpass.link()", CodeSamples.link(), .obj([:]), { Outcomes.step($0) }) {
+                await sdk.masterpass.link()
+            }
+            guard let step else { return }
+            await follow(link, step) { [unowned self] end in
+                if case .completed = end { await self.readAccount(sdk) }
             }
         }
     }
 
-    func initMasterpassProvider() {
-        if !sdkInit.success || sessionId == nil {
-            providerInit.error = "SDK and Session must be initialized first (use InitPaywallSdk)"
-            return
-        }
-        launch(providerInit) { [self] in await runProviderInit(auto: false) }
-    }
-
-    private func runProviderInit(auto: Bool) async {
-        providerInit.start()
-        defer { providerInit.loading = false }
-        let response = await record(
-            providerInit,
-            "providers.masterpass.initialize",
-            CodeSamples.providerInit(),
-            .object(["auto": .bool(auto)])
-        ) { await PaywallSdk.providers.masterpass.initialize() }
-        if response.success, response.data?.masterpassSdkInitialized == true {
-            providerInit.success = true
-        } else {
-            providerInit.error = response.message ?? "Provider initialization failed"
-        }
-    }
-
-    // ========== B) ACCOUNT / CARD OPERATIONS ==========
-
-    func accountAccess() {
-        guard accountGuards(cardList) else { return }
-        launch(cardList) { [self] in await runAccountAccess() }
-    }
-
-    private func runAccountAccess() async {
-        cardList.start()
-        defer { cardList.loading = false }
-        let accountKey = userPhone
-        let user = userId.trimmingCharacters(in: .whitespaces)
-        let response = await record(
-            cardList,
-            "providers.masterpass.getCardList",
-            CodeSamples.getCardList(accountKey, user),
-            .object(["accountKey": .string(accountKey), "accountKeyType": .string("Msisdn"), "userId": .string(user)])
-        ) {
-            await PaywallSdk.providers.masterpass.getCardList(GetCardListParams(accountKey: accountKey, userId: user, accountKeyType: .msisdn))
-        }
-
-        if openOtpIfRequired(response, "accountAccess") { return }
-        if response.status == .success {
-            cards = (response.data?.cards ?? []).map { card in
-                CardRow(
-                    alias: card.cardAlias ?? "",
-                    masked: card.maskedCardNumber ?? "****",
-                    bin: card.cardBin ?? "",
-                    isDefault: card.isDefaultCard == true,
-                    uniqueCardNumber: card.uniqueCardNumber
-                )
-            }
-            cardList.success = true
-            linkedState = !cards.isEmpty
-            if selectedCard == nil { selectedCardAlias = nil }
-        } else {
-            cardList.error = response.message ?? "Get card list failed"
-        }
-    }
-
-    func merchantLinkAction() {
-        guard accountGuards(merchantLink) else { return }
-        launch(merchantLink) { [self] in
-            let accountKey = userPhone
-            let response = await record(
-                merchantLink,
-                "providers.masterpass.linkMerchant",
-                CodeSamples.linkMerchant(accountKey),
-                .object(["accountKey": .string(accountKey)])
-            ) { await PaywallSdk.providers.masterpass.linkMerchant(LinkMerchantParams(accountKey: accountKey)) }
-
-            if openOtpIfRequired(response, "merchantLink") { return }
-            if response.status == .success {
-                merchantLink.success = true
-                linkedState = true
-            } else {
-                let message = response.message ?? "Merchant link failed"
-                merchantLink.error = response.errorCode == "ACCOUNT_NOT_FOUND" || response.providerMeta?.httpStatus == 404
-                    ? "Account not found (404). This may happen after deleting all cards. Error: \(message)"
-                    : message
-            }
-        }
-    }
-
-    func deleteCard() {
-        guard let card = cardToDelete else { return }
-        cardToDelete = nil
-        if userPhone.trimmingCharacters(in: .whitespaces).isEmpty {
-            cardList.error = "UserPhone (accountKey) is required"
-            return
-        }
-        if userId.trimmingCharacters(in: .whitespaces).isEmpty {
-            cardDelete.error = "userId is required"
-            return
-        }
-        launch(cardDelete) { [self] in
-            let accountKey = userPhone
-            let response = await record(
-                cardDelete,
-                "providers.masterpass.deleteCard",
-                CodeSamples.deleteCard(accountKey, card.alias),
-                .object(["accountKey": .string(accountKey), "cardAlias": .string(card.alias)])
-            ) { await PaywallSdk.providers.masterpass.deleteCard(DeleteCardParams(accountKey: accountKey, cardAlias: card.alias)) }
-            if response.status == .success {
-                cardDelete.success = true
-                // The card list is refreshed automatically after a delete.
-                await runAccountAccess()
-            } else {
-                cardDelete.error = response.message ?? "Delete card failed"
-            }
-        }
-    }
-
-    /// "Kart Kaydet".
-    func addCardToMasterpass() {
-        if !isProviderAndSessionReady { addCard.error = "Provider and session must be ready first"; return }
-        if userPhone.isBlankText { addCard.error = "UserPhone (accountKey) is required"; return }
-        if userId.isBlankText { addCard.error = "userId is required"; return }
-        if !cardFieldsFilled { addCard.error = "All card fields are required"; return }
-        if cardAlias.isBlankText { addCard.error = "Card Alias is required"; return }
-
+    func addNewCard() {
+        guard let sdk else { return }
+        let alias = cardAlias.trimmingCharacters(in: .whitespaces)
+        let params = AddCardParams(card: newCard(), alias: alias, termsConsent: terms.input)
+        let request = cardRequest([("alias", .string(alias)), ("termsConsent", .bool(terms.isChecked))])
+        let code = CodeSamples.addCard(alias, holderName, expMonthValue, expYearValue)
         launch(addCard) { [self] in
-            let params = AddCardParams(
-                userId: userId.trimmingCharacters(in: .whitespaces),
-                accountKey: userPhone,
-                accountAliasName: cardAlias.trimmingCharacters(in: .whitespaces),
-                cardHolderName: cardHolderName,
-                cardNumber: cardNumber.input,
-                expiryDate: expiryMonth + expiryYear,
-                cvv: cvv.cvvInput!,
-                termsConsent: terms.input,
-                requestReferenceNumber: Self.numericReference(),
-                accountKeyType: .msisdn
-            )
-            let response = await record(
-                addCard,
-                "providers.masterpass.addCard",
-                CodeSamples.addCard(params.userId, params.accountKey, params.accountAliasName, cardHolderName, params.expiryDate, params.requestReferenceNumber),
-                cardRequest([
-                    "userId": .string(params.userId),
-                    "accountKey": .string(params.accountKey),
-                    "accountAliasName": .string(params.accountAliasName),
-                    "requestReferenceNumber": .string(params.requestReferenceNumber),
-                    "termsConsent": .bool(terms.isChecked),
-                ])
-            ) { await PaywallSdk.providers.masterpass.addCard(params) }
-
-            if openOtpIfRequired(response, "addCard") { return }
-            switch response.status {
-            case .success:
-                addCard.success = true
-            case .actionRequired:
-                if let url = response.data?.redirectUrl { offerThreeD(url, nil, nil) }
-                addCard.error = "3D Secure required. URL: \(response.data?.redirectUrl ?? "N/A")"
-            case .failed:
-                addCard.error = response.message ?? "Add card failed"
+            let step = await record(addCard, "sdk.masterpass.addCard", code, request, { Outcomes.step($0) }) {
+                await sdk.masterpass.addCard(params)
+            }
+            guard let step else { return }
+            await follow(addCard, step) { [unowned self] end in
+                if case .completed = end { await self.readAccount(sdk) }
             }
         }
     }
 
-    // ========== C) PAYMENT TEST AREA ==========
+    func confirmRemove(_ card: MasterpassCard) {
+        cardToRemove = card
+    }
 
-    func payWithRegisteredCard() {
-        let action = registeredPayment
-        guard isProviderAndSessionReady else { action.error = "Provider and Session must be ready first"; return }
-        guard !cards.isEmpty else { action.error = "No registered cards available. Please get card list first."; return }
-        guard let card = selectedCard else { action.error = "Please select a registered card"; return }
-        guard !card.alias.isBlankText else { action.error = "Card alias is missing"; return }
-        guard !card.bin.isBlankText else { action.error = "Card BIN is missing"; return }
-        guard let sessionId else { action.error = "SessionId not found"; return }
-        guard let detail = paymentDetail(action) else { return }
-
-        launch(action) { [self] in
-            let params = PaymentInitParams(
-                paymentSource: .registeredCard,
-                paymentDetail: detail,
-                cardData: PaymentCardData(cardAlias: card.alias),
-                products: sdkProducts(),
-                sessionId: sessionId,
-                // The alias is sent as ownerName for registered cards.
-                card: PaymentInitCard(cardBin: card.bin, cardMasked: card.masked, ownerName: card.alias),
-                customer: customer()
-            )
-            let name = "payment.initPayment (REGISTERED_CARD)"
-            let response = await record(
-                action,
-                name,
-                CodeSamples.paymentRegistered(card.alias, card.bin, card.masked, detail),
-                paymentRequest(detail, [
-                    "paymentSource": .string("REGISTERED_CARD"),
-                    "cardAlias": .string(card.alias),
-                    "cardBin": .string(card.bin),
-                ])
-            ) { await PaywallSdk.payment.initPayment(params) }
-            handlePayment(action, name, response, detail)
+    func removeSavedCard(_ card: MasterpassCard) {
+        cardToRemove = nil
+        guard let sdk else { return }
+        launch(removeCard) { [self] in
+            let step = await record(
+                removeCard,
+                "sdk.masterpass.removeCard",
+                CodeSamples.removeCard(card.alias),
+                .obj(["alias": card.alias]),
+                { Outcomes.step($0) }
+            ) { await sdk.masterpass.removeCard(RemoveCardParams(alias: card.alias)) }
+            guard let step else { return }
+            await follow(removeCard, step) { [unowned self] end in
+                if case .completed = end { await self.readAccount(sdk) }
+            }
         }
     }
 
-    func payWithManualCard() {
-        let action = manualPayment
-        guard isProviderAndSessionReady else { action.error = "Provider and Session must be ready first"; return }
-        guard sessionId != nil else { action.error = "SessionId not found"; return }
-        guard !userPhone.isBlankText else { action.error = "UserPhone (accountKey) is required for registerAndPurchase"; return }
-        guard !userId.isBlankText else { action.error = "UserId is required for registerAndPurchase"; return }
-        guard cardFieldsFilled else { action.error = "All card fields are required"; return }
-        if saveCardOnPayment && cardAlias.isBlankText { action.error = "Card Alias is required when saving card"; return }
-        guard let detail = paymentDetail(action) else { return }
-        if saveCardOnPayment { registerAndPurchase(detail) } else { manualPaymentInit(detail) }
+    // ========== C) PAYMENT ==========
+
+    /// Sum of the amounts typed; Paywall refuses the payment unless it equals the intent's amount.
+    var productTotal: Decimal {
+        products.reduce(Decimal(0)) { $0 + (Self.amount($1.productAmount) ?? 0) }
     }
 
-    private func manualPaymentInit(_ detail: PaymentDetail) {
-        launch(manualPayment) { [self] in
-            let params = PaymentInitParams(
-                paymentSource: .manualCard,
-                paymentDetail: detail,
-                cardData: PaymentCardData(
-                    cardNumber: cardNumber.input,
-                    ownerName: cardHolderName,
-                    expiryDate: expiryMonth + expiryYear,
-                    cvv: cvv.cvvInput
-                ),
-                products: sdkProducts(),
-                sessionId: sessionId,
-                customer: customer()
-            )
-            let name = "payment.initPayment (MANUAL_CARD)"
-            let response = await record(
-                manualPayment,
-                name,
-                CodeSamples.paymentManual(cardHolderName, expiryMonth + expiryYear, detail),
-                paymentRequest(detail, ["paymentSource": .string("MANUAL_CARD"), "cardData": cardRequest([:])])
-            ) { await PaywallSdk.payment.initPayment(params) }
-            handlePayment(manualPayment, name, response, detail)
-        }
+    func addProduct() {
+        products.append(ProductInput(productId: "P\(products.count + 1)", productName: "", productAmount: "0"))
     }
 
-    private func registerAndPurchase(_ detail: PaymentDetail) {
-        launch(manualPayment) { [self] in
-            let alias = cardAlias.trimmingCharacters(in: .whitespaces)
-            let params = RegisterAndPurchaseParams(
-                accountKey: userPhone,
-                merchantUserId: userId.trimmingCharacters(in: .whitespaces),
-                paymentDetail: detail,
-                cardData: RegisterCardData(
-                    cardNumber: cardNumber.input,
-                    cardHolderName: cardHolderName,
-                    expiryDate: expiryMonth + expiryYear,
-                    cvv: cvv.cvvInput!,
-                    cardAlias: alias
-                ),
-                termsConsent: terms.input,
-                products: sdkProducts(),
-                sessionId: sessionId,
-                accountKeyType: .msisdn,
-                customer: customer(),
-                // registerAndPurchase is sent with force3D: true.
-                force3D: true
-            )
-            let response = await record(
-                manualPayment,
-                "payment.registerAndPurchase",
-                CodeSamples.registerAndPurchase(params.accountKey, params.merchantUserId, cardHolderName, expiryMonth + expiryYear, alias, detail),
-                paymentRequest(detail, [
-                    "accountKey": .string(params.accountKey),
-                    "accountKeyType": .string("Msisdn"),
-                    "merchantUserId": .string(params.merchantUserId),
-                    "force3D": .bool(true),
-                    "cardData": cardRequest(["cardAlias": .string(alias)]),
-                    "termsConsent": .bool(terms.isChecked),
-                ])
-            ) { await PaywallSdk.payment.registerAndPurchase(params) }
-            handlePayment(manualPayment, "payment.registerAndPurchase", response, detail)
-        }
+    func removeProduct(_ id: UUID) {
+        products.removeAll { $0.id == id }
     }
 
-    private func handlePayment(
-        _ action: ActionState,
-        _ name: String,
-        _ response: SdkResponse<MasterpassPaymentInitResult>,
-        _ detail: PaymentDetail
-    ) {
-        if openOtpIfRequired(response, name) { return }
-        let data = response.data
-        if response.actionType == .threeD {
-            if let url = data?.redirectUrl { offerThreeD(url, detail.successUrl, detail.failUrl) }
-            action.error = "3D Secure required. URL: \(data?.redirectUrl ?? "N/A")"
-        } else if response.status == .actionRequired {
-            action.error = response.message ?? "Action required"
-        } else if response.status == .success {
-            action.success = true
-        } else {
-            action.error = response.message ?? "Payment failed"
+    func startPayment() {
+        guard let sdk else { return }
+        var productList: [Product] = []
+        for product in products {
+            guard let amount = Self.amount(product.productAmount) else {
+                toolError(pay, "Ürün tutarı sayı olmalı (örneğin 10 ya da 10.50)")
+                return
+            }
+            productList.append(Product(productId: product.productId, productName: product.productName, productAmount: amount))
         }
-    }
+        let intent = intentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let success = successUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fail = failUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let alias = cardAlias.trimmingCharacters(in: .whitespaces)
+        let customer = customer()
 
-    // ========== D) OTP / ACTION FLOW HANDLER ==========
-
-    /// Opens the OTP sheet when a response asks for OTP (payments, accountAccess, merchantLink and addCard).
-    private func openOtpIfRequired<T>(_ response: SdkResponse<T>, _ action: String) -> Bool {
-        guard response.status == .actionRequired, response.actionType == .bankOtp || response.actionType == .masterpassOtp else {
-            return false
+        let source: PaymentSource
+        let sourceCode: String
+        let sourceJSON: JSON
+        switch paySource {
+        case .saved:
+            source = .saved(alias: selectedAlias)
+            sourceCode = CodeSamples.savedSource(selectedAlias)
+            sourceJSON = .obj(["saved": selectedAlias])
+        case .new:
+            source = .new(card: newCard())
+            sourceCode = CodeSamples.newSource(holderName, expMonthValue, expYearValue, saveAlias: nil)
+            sourceJSON = .obj(["new": cardRequest()])
+        case .save:
+            source = .new(card: newCard(), save: CardSave(alias: alias, termsConsent: terms.input))
+            sourceCode = CodeSamples.newSource(holderName, expMonthValue, expYearValue, saveAlias: alias)
+            sourceJSON = .obj([
+                "new": cardRequest(),
+                "save": JSON.obj(["alias": alias, "termsConsent": terms.isChecked]),
+            ])
         }
-        awaitingOtp = true
-        pendingAction = action
-        otp.clear()
-        otpResendMessage = nil
-        otpRequest = OtpRequest(
-            title: response.actionType == .bankOtp ? "Banka OTP'si" : "Masterpass OTP'si",
-            message: response.message ?? "Telefonuna gelen kodu gir.",
-            pendingAction: action
+        let request = JSON.obj([
+            "intentId": intent,
+            "source": sourceJSON,
+            "successUrl": success,
+            "failUrl": fail,
+            "products": JSON.array(productList.map(SdkJSON.product)),
+            "customer": customer.map(SdkJSON.customer),
+        ])
+        let code = CodeSamples.pay(
+            intentId: intent,
+            source: sourceCode,
+            usesCard: paySource != .saved,
+            successUrl: success,
+            failUrl: fail,
+            products: productList,
+            customer: customer
         )
-        return true
+        let params = PayParams(
+            intentId: intent,
+            source: source,
+            successUrl: success,
+            failUrl: fail,
+            products: productList,
+            customer: customer
+        )
+        launch(pay) { [self] in
+            threeD = nil
+            readyToCommit = nil
+            let step = await record(pay, "sdk.masterpass.pay", code, request, { Outcomes.step($0) }) {
+                await sdk.masterpass.pay(params)
+            }
+            guard let step else { return }
+            await follow(pay, step) { [unowned self] end in
+                if case let .readyToCommit(ready) = end { self.readyToCommit = ready.commit }
+            }
+        }
     }
 
-    /// Sends the entered OTP.
-    func submitOtp() {
-        guard let request = otpRequest else { return }
-        otpRequest = nil
-        launch(otpVerify) { [self] in
-            let response = await record(
-                otpVerify,
-                "providers.masterpass.verifyOtp",
-                CodeSamples.verifyOtp(),
-                .object([
-                    "otp": .string("\(otp.digitCount) hane (güvenli alan)"),
-                    "otpIstenenIslem": .string(request.pendingAction),
-                ])
-            ) { await PaywallSdk.providers.masterpass.verifyOtp(VerifyOtpParams(otp: otp.otpInput!)) }
+    /// Opens the 3D page with `Redirect3dStep.redirect(from:)` from the top-most view controller.
+    func openThreeD() {
+        guard let step = threeD else { return }
+        let now = Date()
+        let note: String
+        if let controller = UIApplication.shared.topViewController {
+            step.redirect(from: controller)
+            note = "Adres uygulama içi Safari ekranında (SFSafariViewController) açıldı. Dönüş adresinde commit'i sunucu yapar."
+        } else {
+            note = "Açılamadı: sayfayı gösterecek bir UIViewController bulunamadı."
+        }
+        logs.append(FlowStep(startedAt: now, endedAt: now, actionName: "step.redirect(from:)", code: CodeSamples.redirect(), note: note))
+    }
+
+    // ========== CODE STEPS ==========
+
+    /// Follows `step`: a code step opens the code sheet, a 3D step is offered, any other step ends the flow.
+    private func follow<S: SdkStep>(_ action: ActionState, _ step: S, _ onEnd: @escaping @MainActor (S) async -> Void) async {
+        switch step.stepCase {
+        case let .otpRequired(otpStep):
             otp.clear()
-            let data = response.data
-            if response.status == .success {
-                if pendingAction == "merchantLink" { linkedState = true }
-                resetOtp()
-                otpVerify.success = true
-                // Nothing is triggered automatically; the user presses the button again.
-            } else if response.status == .actionRequired, response.actionType == .bankOtp || response.actionType == .masterpassOtp {
-                // Chained OTP (e.g. 5008 -> 5001): the sheet opens again.
-                _ = openOtpIfRequired(response, request.pendingAction)
-            } else if response.status == .actionRequired, response.actionType == .threeD {
-                resetOtp()
-                if let url = data?.redirectUrl { offerThreeD(url, data?.successUrl, data?.failUrl) }
-                otpVerify.error = "3D Secure required. URL: \(data?.redirectUrl ?? "N/A")"
-            } else {
-                otpVerify.error = response.message ?? "OTP verification failed"
-                resetOtp()
-            }
+            rta.clear()
+            otpPrompt = prompt(otpStep, action, onEnd)
+        case let .redirect3d(redirect):
+            threeD = redirect
+        case .readyToCommit, .completed, .failed, .unknown:
+            await onEnd(step)
         }
     }
 
-    func cancelOtp() {
-        otpRequest = nil
-        resetOtp()
-    }
-
-    func resendOtp() {
-        otpResendMessage = nil
-        otpResendLoading = true
-        let task = Task { [self] in
-            defer { otpResendLoading = false }
-            let response = await record(nil, "providers.masterpass.resendOtp", CodeSamples.resendOtp(), .object([:])) {
-                await PaywallSdk.providers.masterpass.resendOtp()
+    private func prompt<S: SdkStep>(
+        _ step: OtpRequiredStep<S>,
+        _ action: ActionState,
+        _ onEnd: @escaping @MainActor (S) async -> Void
+    ) -> OtpPrompt {
+        let id = UUID()
+        let kind = step.kind
+        return OtpPrompt(
+            id: id,
+            kind: kind,
+            canResend: step.canResend,
+            remainingResends: step.remainingResends,
+            lastError: step.lastError,
+            action: action,
+            submit: { [unowned self] input, digits in
+                let next = await self.record(
+                    action,
+                    "step.submit(code)",
+                    CodeSamples.submit(kind),
+                    .obj(["kind": kind.wireValue, "code": "\(digits) hane (güvenli alan)"]),
+                    { Outcomes.step($0) }
+                ) { await step.submit(input) }
+                self.closePrompt(id)
+                if let next { await self.follow(action, next, onEnd) }
+            },
+            resend: { [unowned self] in
+                let next = await self.record(action, "step.resend()", CodeSamples.resend(), .obj([:]), { Outcomes.step($0) }) {
+                    await step.resend()
+                }
+                self.closePrompt(id)
+                if let next { await self.follow(action, next, onEnd) }
             }
-            otpResendMessage = response.success ? "OTP tekrar gönderildi. Lütfen yeni kodu girin." : (response.message ?? "OTP tekrar gönderilemedi.")
-        }
-        tasks.append(task)
+        )
     }
 
-    private func resetOtp() {
-        awaitingOtp = false
-        pendingAction = nil
+    func submitCode() {
+        guard let prompt = otpPrompt else { return }
+        let field = prompt.kind == .rta ? rta : otp
+        guard let input = field.otpInput else { return }
+        let digits = field.digitCount
+        launch(prompt.action) { await prompt.submit(input, digits) }
     }
 
-    private func offerThreeD(_ url: String, _ success: String?, _ fail: String?) {
-        guard let parsed = URL(string: url) else { return }
-        threeD = ThreeDRequest(url: parsed, successUrl: success, failUrl: fail)
+    func resendCode() {
+        guard let prompt = otpPrompt else { return }
+        launch(prompt.action) { await prompt.resend() }
     }
 
-    func onThreeDFinished(_ result: String, lastUrl: String) {
-        threeDOpen = nil
-        addStep("3D", error: "\(result)\n\(lastUrl)")
+    /// The payer left the code screen: the step is dropped, nothing is sent.
+    func cancelCode() {
+        guard let prompt = otpPrompt else { return }
+        otpPrompt = nil
+        let now = Date()
+        logs.append(FlowStep(
+            startedAt: now,
+            endedAt: now,
+            actionName: "Kod ekranı kapatıldı",
+            note: "Adım (\(prompt.kind.wireValue)) bırakıldı; Masterpass'e bir şey gönderilmedi."
+        ))
+    }
+
+    private func closePrompt(_ id: UUID) {
+        if otpPrompt?.id == id { otpPrompt = nil }
     }
 
     // ========== DEBUG ==========
@@ -698,168 +574,108 @@ final class HarnessState: ObservableObject {
     func clearLogs() { logs = [] }
 
     func logsAsJSON() -> String {
-        let steps: [PaywallJSON] = logs.enumerated().map { index, step in
-            var object: [String: PaywallJSON] = [
-                "step": .number(String(index + 1)),
-                "timestamp": .string(ISO8601DateFormatter().string(from: step.startedAt)),
-                "durationMs": .number(String(Int(step.endedAt.timeIntervalSince(step.startedAt) * 1000))),
-                "actionName": .string(step.actionName),
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let steps: [JSON] = logs.enumerated().map { index, step in
+            var pairs: [(String, JSON)] = [
+                ("step", (index + 1).json),
+                ("timestamp", .string(formatter.string(from: step.startedAt))),
+                ("durationMs", Int(step.endedAt.timeIntervalSince(step.startedAt) * 1000).json),
+                ("actionName", .string(step.actionName)),
             ]
-            if let value = step.request { object["request"] = value }
-            if let value = step.response { object["response"] = value }
-            if let value = step.normalized { object["normalizedResult"] = value }
-            if let guidance = step.guidance {
-                object["neYapilmali"] = .object([
-                    "baslik": .string(guidance.title),
-                    "anlami": .string(guidance.meaning),
-                    "adimlar": .array(guidance.nextSteps.map(PaywallJSON.string)),
-                ])
-            }
-            if let value = step.code { object["merchantKodu"] = .string(value) }
-            if let value = step.error { object["error"] = .string(value) }
-            return .object(object)
+            if let request = step.request { pairs.append(("request", request)) }
+            if let outcome = step.outcome { pairs.append(("result", outcome.json)) }
+            if let code = step.code { pairs.append(("merchantKodu", .string(code))) }
+            if let note = step.note { pairs.append(("not", .string(note))) }
+            return .object(pairs)
         }
-        return PaywallJSON.array(steps).jsonString(pretty: true)
-    }
-
-    func addProduct() {
-        products.append(ProductRow("PRODUCT-\(products.count + 1)", "New Product", "1", "0", "0"))
-    }
-
-    func removeProduct(_ product: ProductRow) {
-        products.removeAll { $0.id == product.id }
-        updatePaymentAmountFromProducts()
-    }
-
-    func updatePaymentAmountFromProducts() {
-        paymentAmount = NSDecimalNumber(decimal: productTotal).stringValue
+        return JSON.array(steps).pretty
     }
 
     // ========== helpers ==========
 
-    private func accountGuards(_ action: ActionState) -> Bool {
-        let error: String?
-        if awaitingOtp {
-            error = "OTP verification required. Please complete OTP verification first."
-        } else if !isProviderAndSessionReady {
-            error = "Provider and session must be ready first"
-        } else if userPhone.isBlankText {
-            error = "UserPhone (accountKey) is required"
-        } else if userId.isBlankText {
-            error = "userId is required for Masterpass account access"
-        } else {
-            error = nil
+    /// Expiry values are passed as typed; an empty or invalid one becomes 0 so the SDK's own check answers.
+    private var expMonthValue: Int { Int(expMonth.trimmingCharacters(in: .whitespaces)) ?? 0 }
+    private var expYearValue: Int { Int(expYear.trimmingCharacters(in: .whitespaces)) ?? 0 }
+
+    private func newCard() -> NewCard {
+        NewCard(number: cardNumber.input, expMonth: expMonthValue, expYear: expYearValue, cvv: cvv.cvvInput!, holderName: holderName)
+    }
+
+    /// Card values for the log, masked: the secure fields never expose them to the app.
+    private func cardRequest(_ extra: [(String, JSON)] = []) -> JSON {
+        .object([
+            ("number", .string("\(cardNumber.bin ?? "")******** (\(cardNumber.digitCount) hane, güvenli alan)")),
+            ("expMonth", .string(expMonth)),
+            ("expYear", .string(expYear)),
+            ("cvv", .string("*** (\(cvv.digitCount) hane, güvenli alan)")),
+            ("holderName", .string(holderName)),
+        ] + extra)
+    }
+
+    /// `nil` when no customer field is filled: Paywall fills what is missing.
+    private func customer() -> Customer? {
+        let fullName = customerName.nonBlank
+        let phone = customerPhone.nonBlank
+        let email = customerEmail.nonBlank
+        guard fullName != nil || phone != nil || email != nil else { return nil }
+        return Customer(fullName: fullName, phone: phone, email: email)
+    }
+
+    /// `10`, `10.50` or `10,50`; anything else is not an amount. A minus sign is let through for the SDK's own check.
+    static func amount(_ text: String) -> Decimal? {
+        let value = text.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
+        guard value.range(of: #"^-?[0-9]+(\.[0-9]+)?$"#, options: .regularExpression) != nil else { return nil }
+        return Decimal(string: value, locale: Locale(identifier: "en_US_POSIX"))
+    }
+
+    private func toolError(_ action: ActionState, _ message: String) {
+        action.outcome = nil
+        action.code = nil
+        action.error = message
+    }
+
+    private func save(_ field: SavedField, _ value: String) { defaults.set(value, forKey: field.rawValue) }
+
+    private func saveProducts() {
+        let list = products.map { ["productId": $0.productId, "productName": $0.productName, "productAmount": $0.productAmount] }
+        defaults.set(list, forKey: SavedField.products.rawValue)
+    }
+
+    private static func loadProducts(_ defaults: UserDefaults) -> [ProductInput]? {
+        guard let list = defaults.array(forKey: SavedField.products.rawValue) as? [[String: String]] else { return nil }
+        return list.map {
+            ProductInput(productId: $0["productId"] ?? "", productName: $0["productName"] ?? "", productAmount: $0["productAmount"] ?? "")
         }
-        guard let error else { return true }
-        action.error = error
-        action.success = false
-        return false
     }
 
-    private var cardFieldsFilled: Bool {
-        cardNumber.digitCount > 0 && !cardHolderName.isBlankText && !expiryMonth.isBlankText && !expiryYear.isBlankText && cvv.digitCount > 0
-    }
-
-    /// Amount follows the product total; currencyId 1, clientIp 192.168.1.1, installment 1, new merchant code.
-    private func paymentDetail(_ action: ActionState) -> PaymentDetail? {
-        if productTotal > 0 { updatePaymentAmountFromProducts() }
-        guard let amount = Decimal(string: paymentAmount.replacingOccurrences(of: ",", with: ".")) else {
-            action.error = "Amount must be a number"
-            return nil
-        }
-        return PaymentDetail(
-            amount: amount,
-            currencyId: 1,
-            merchantUniqueCode: "MERCHANT-\(Int(Date().timeIntervalSince1970 * 1000))",
-            trackingCode: trackingCode,
-            successUrl: successUrl,
-            failUrl: failUrl,
-            clientIp: "192.168.1.1",
-            installment: 1
-        )
-    }
-
-    private func sdkProducts() -> [Product] {
-        products.map { Product(productId: $0.code, productName: $0.name, productAmount: $0.total) }
-    }
-
-    private func customer() -> Customer {
-        Customer(fullName: customerFullName, phone: customerPhone, email: customerEmail, identityNumber: customerIdentityNumber)
-    }
-
-    private func paymentRequest(_ detail: PaymentDetail, _ extra: [String: PaywallJSON]) -> PaywallJSON {
-        var object = extra
-        object["sessionId"] = sessionId.map(PaywallJSON.string) ?? .null
-        object["paymentDetail"] = .object([
-            "amount": .number(NSDecimalNumber(decimal: detail.amount).stringValue),
-            "currencyId": .number(String(detail.currencyId)),
-            "merchantUniqueCode": .string(detail.merchantUniqueCode),
-            "trackingCode": .string(detail.trackingCode),
-            "successUrl": .string(detail.successUrl),
-            "failUrl": .string(detail.failUrl),
-            "clientIp": .string(detail.clientIp),
-            "installment": .number(String(detail.installment)),
-        ])
-        object["customer"] = .object([
-            "fullName": .string(customerFullName),
-            "phone": .string(customerPhone),
-            "email": .string(customerEmail),
-            "identityNumber": .string(customerIdentityNumber),
-        ])
-        object["products"] = .array(sdkProducts().map {
-            .object([
-                "productId": .string($0.productId),
-                "productName": .string($0.productName),
-                "productAmount": .number(NSDecimalNumber(decimal: $0.productAmount).stringValue),
-            ])
-        })
-        return .object(object)
-    }
-
-    /// Card values as shown in the log (masked); the app cannot read them anyway.
-    private func cardRequest(_ extra: [String: PaywallJSON]) -> PaywallJSON {
-        var object = extra
-        object["cardNumber"] = .string("\(cardNumber.bin.map { String($0.prefix(4)) } ?? "****") **** **** **** (\(cardNumber.digitCount) hane, güvenli alan)")
-        object["cardHolderName"] = .string(cardHolderName)
-        object["expiryDate"] = .string(expiryMonth + expiryYear)
-        object["cvv"] = .string("***")
-        return .object(object)
-    }
-
-    /// One SDK call: runs it, keeps the response on the button and adds one card to the "Akış" tab.
+    /// One SDK call: runs it, keeps the result on the button and adds one card to the "Akış" tab.
+    /// A thrown error (`create`, `getAccount`) becomes the result; `nil` is returned then.
     private func record<T>(
-        _ action: ActionState?,
+        _ action: ActionState,
         _ name: String,
         _ code: String,
-        _ request: PaywallJSON,
-        _ call: () async -> SdkResponse<T>
-    ) async -> SdkResponse<T> {
+        _ request: JSON,
+        _ describe: (T) -> Outcome,
+        _ call: () async throws -> T
+    ) async -> T? {
         let startedAt = Date()
-        let response = await call()
-        let guidance = Guide.of(name, response)
-        let json = SdkJSON.response(response)
-        if let action {
-            action.response = json
-            action.status = response.status
-            action.guidance = guidance
-            action.code = code
+        let value: T?
+        let outcome: Outcome
+        do {
+            let result = try await call()
+            value = result
+            outcome = describe(result)
+        } catch {
+            value = nil
+            outcome = Outcomes.error(error)
         }
-        logs.append(FlowStep(
-            startedAt: startedAt,
-            endedAt: Date(),
-            actionName: name,
-            code: code,
-            request: request,
-            response: json,
-            normalized: SdkJSON.normalized(response),
-            guidance: guidance
-        ))
-        return response
-    }
-
-    private func addStep(_ action: String, error: String) {
-        let now = Date()
-        logs.append(FlowStep(startedAt: now, endedAt: now, actionName: action, error: error))
+        // "Yenile" stopped this call: its result belongs to the previous run.
+        if Task.isCancelled { return nil }
+        action.outcome = outcome
+        action.code = code
+        logs.append(FlowStep(startedAt: startedAt, endedAt: Date(), actionName: name, code: code, request: request, outcome: outcome))
+        return value
     }
 
     /// Runs one button's work with loading state.
@@ -872,11 +688,25 @@ final class HarnessState: ObservableObject {
         }
         tasks.append(task)
     }
-
-    /// 12-digit random numeric reference.
-    static func numericReference() -> String { String((0..<12).map { _ in Character(String(Int.random(in: 0...9))) }) }
 }
 
 extension String {
     var isBlankText: Bool { trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    /// Trimmed, or `nil` when blank.
+    var nonBlank: String? {
+        let value = trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+}
+
+extension UIApplication {
+    /// The view controller on top of the key window: the 3D page is presented from it.
+    var topViewController: UIViewController? {
+        let scenes = connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        var top = scene?.keyWindow?.rootViewController
+        while let presented = top?.presentedViewController { top = presented }
+        return top
+    }
 }

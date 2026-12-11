@@ -10,6 +10,7 @@ struct PaywallTestToolApp: App {
         WindowGroup {
             ContentView(state: state, network: network)
                 .tint(Theme.primary)
+                // Debug-only SDK hook: every Paywall and Masterpass request appears in the "Ağ" tab.
                 .onAppear { PaywallSdk.setNetworkListener(network) }
         }
     }
@@ -39,31 +40,27 @@ struct ContentView: View {
                 .tabItem { Label("Rehber", systemImage: "book") }
                 .tag(3)
         }
-        .confirmationDialog("Test aracını sıfırla", isPresented: $showRefresh, titleVisibility: .visible) {
-            Button("Sıfırla") { refresh(clearSavedFields: false) }
-            Button("Sıfırla ve alanları sil", role: .destructive) { refresh(clearSavedFields: true) }
+        .confirmationDialog("Test aracını yenile", isPresented: $showRefresh, titleVisibility: .visible) {
+            Button("Yenile") { refresh(clearSavedFields: false) }
+            Button("Yenile ve alanları sil", role: .destructive) { refresh(clearSavedFields: true) }
             Button("Vazgeç", role: .cancel) {}
         } message: {
-            Text("Session, kartlar, OTP/3D adımları ve loglar sıfırlanır; form alanları korunur. "
-                + "Kart numarası ve CVV hiç kaydedilmez. Koşul onay kutusu programatik olarak temizlenemez.")
+            Text("SDK örneği, hesap, kartlar, kod / 3D adımları, Akış ve Ağ kayıtları sıfırlanır. Girdiğin alanlar "
+                + "(temp token, intent ID, kart sahibi...) kalır. Kart numarası ve CVV güvenlik gereği hiç kaydedilmez. "
+                + "Koşul onay kutusu programla kaldırılamaz.")
         }
-        .sheet(item: $state.otpRequest, onDismiss: {
-            if state.otpRequest == nil && state.otpVerify.loading == false { state.cancelOtp() }
-        }) { request in
-            OtpSheet(state: state, request: request)
+        .sheet(item: $state.otpPrompt) { prompt in
+            OtpSheet(state: state, prompt: prompt)
         }
         .alert(
             "Kart silinsin mi?",
-            isPresented: Binding(get: { state.cardToDelete != nil }, set: { if !$0 { state.cardToDelete = nil } }),
-            presenting: state.cardToDelete
-        ) { _ in
-            Button("PaywallSdk.providers.masterpass.deleteCard", role: .destructive) { state.deleteCard() }
-            Button("Vazgeç", role: .cancel) { state.cardToDelete = nil }
+            isPresented: Binding(get: { state.cardToRemove != nil }, set: { if !$0 { state.cardToRemove = nil } }),
+            presenting: state.cardToRemove
+        ) { card in
+            Button("sdk.masterpass.removeCard", role: .destructive) { state.removeSavedCard(card) }
+            Button("Vazgeç", role: .cancel) { state.cardToRemove = nil }
         } message: { card in
-            Text("\"\(card.alias)\" kartı Masterpass hesabından kaldırılacak.")
-        }
-        .fullScreenCover(item: $state.threeDOpen) { request in
-            ThreeDSheet(request: request) { result, lastUrl in state.onThreeDFinished(result, lastUrl: lastUrl) }
+            Text("\(card.alias) (\(card.maskedNumber)) Masterpass hesabından silinecek.")
         }
     }
 
@@ -81,16 +78,15 @@ struct ContentView: View {
                     VStack(spacing: 1) {
                         Text("Paywall Test").font(.headline)
                         HStack(spacing: 4) {
+                            Text("PaywallSDK \(PaywallSdk.version) ·").foregroundStyle(.secondary)
                             Text(state.environment.rawValue.uppercased()).bold().foregroundStyle(environmentColor)
-                            Text("· SDK \(PaywallSdk.version) · Masterpass \(PaywallSdk.masterpassVersion)")
-                                .foregroundStyle(.secondary)
                         }
                         .font(.caption2)
                     }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button { showRefresh = true } label: { Image(systemName: "arrow.counterclockwise") }
-                        .accessibilityLabel("Sıfırla")
+                        .accessibilityLabel("Yenile")
                 }
             }
         }
@@ -100,7 +96,7 @@ struct ContentView: View {
         switch state.environment {
         case .prod: return .red
         case .test: return .orange
-        case .dev: return .blue
+        case .dev: return Theme.primary
         }
     }
 

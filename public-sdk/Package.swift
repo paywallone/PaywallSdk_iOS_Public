@@ -1,6 +1,6 @@
 // swift-tools-version: 5.10
 //
-// Paywall iOS SDK 1.0.0 (Masterpass iOS SDK 1.7.1 dahil).
+// Paywall iOS SDK 2.0.0 (Masterpass iOS SDK 1.7.1 dahil).
 
 import PackageDescription
 

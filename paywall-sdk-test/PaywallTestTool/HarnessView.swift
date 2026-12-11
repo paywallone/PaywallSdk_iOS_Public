@@ -2,24 +2,17 @@ import PaywallSDK
 import SwiftUI
 import UIKit
 
-/// "Test" tab: progress, 1) connection, 2) account / cards, 3) payment, OTP result.
+/// "Test" tab: progress, A) create, B) account and cards, new card, C) payment.
 struct HarnessView: View {
     @ObservedObject var state: HarnessState
 
     var body: some View {
         VStack(spacing: 24) {
-            ProgressHeader(
-                state: state,
-                sdkInit: state.sdkInit,
-                providerInit: state.providerInit,
-                cardList: state.cardList,
-                registered: state.registeredPayment,
-                manual: state.manualPayment
-            )
-            ConnectionSection(state: state, sdkInit: state.sdkInit, providerInit: state.providerInit)
-            AccountSection(state: state, cardList: state.cardList, cardDelete: state.cardDelete)
-            PaymentSection(state: state, cardNumber: state.cardNumber, cvv: state.cvv, terms: state.terms)
-            OtpSection(action: state.otpVerify)
+            ProgressHeader(state: state, create: state.create, getAccount: state.getAccount, pay: state.pay)
+            CreateSection(state: state)
+            AccountSection(state: state, removeCard: state.removeCard)
+            NewCardSection(state: state, cardNumber: state.cardNumber, cvv: state.cvv, terms: state.terms)
+            PaymentSection(state: state)
         }
     }
 }
@@ -28,33 +21,27 @@ struct HarnessView: View {
 
 private struct ProgressHeader: View {
     @ObservedObject var state: HarnessState
-    @ObservedObject var sdkInit: ActionState
-    @ObservedObject var providerInit: ActionState
-    @ObservedObject var cardList: ActionState
-    @ObservedObject var registered: ActionState
-    @ObservedObject var manual: ActionState
+    @ObservedObject var create: ActionState
+    @ObservedObject var getAccount: ActionState
+    @ObservedObject var pay: ActionState
 
-    private var paymentKind: StatusKind {
-        if registered.success || manual.success { return .success }
-        if registered.actionRequired || manual.actionRequired || state.threeD != nil { return .action }
-        if registered.error != nil || manual.error != nil { return .failed }
-        return .idle
-    }
+    /// The server still has to commit: `ready_to_commit`, or `redirect_3d` (the server commits at the return address).
+    private var commitKind: StatusKind { state.readyToCommit != nil || state.threeD != nil ? .action : .idle }
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
-            Step(number: 1, title: "SDK", kind: sdkInit.kind, loading: sdkInit.loading)
-            Connector()
-            Step(number: 2, title: "Masterpass", kind: providerInit.kind, loading: providerInit.loading)
+            Step(number: 1, title: "SDK", kind: create.kind, loading: create.loading)
             Connector()
             Step(
-                number: 3,
-                title: state.cards.isEmpty ? "Kartlar" : "Kartlar (\(state.cards.count))",
-                kind: cardList.kind,
-                loading: cardList.loading
+                number: 2,
+                title: state.cards.isEmpty ? "Hesap" : "Kartlar (\(state.cards.count))",
+                kind: getAccount.kind,
+                loading: getAccount.loading
             )
             Connector()
-            Step(number: 4, title: "Ödeme", kind: paymentKind, loading: registered.loading || manual.loading)
+            Step(number: 3, title: "Ödeme", kind: pay.kind, loading: pay.loading)
+            Connector()
+            Step(number: 4, title: "Commit", kind: commitKind, loading: false)
         }
         .padding(.vertical, 14)
         .padding(.horizontal, 8)
@@ -97,361 +84,349 @@ private struct ProgressHeader: View {
     }
 }
 
-// MARK: - 1) Connection
+// MARK: - A) create
 
-private struct ConnectionSection: View {
+private struct CreateSection: View {
     @ObservedObject var state: HarnessState
-    @ObservedObject var sdkInit: ActionState
-    @ObservedObject var providerInit: ActionState
-
-    private var locked: Bool { sdkInit.success }
 
     var body: some View {
         FormSection(
-            title: "1 · Bağlantı",
-            footer: "Token'ı merchant backend'i üretir. initPaywallSdk başarılı olunca providers.masterpass.initialize otomatik çağrılır."
+            title: "A · SDK'yı başlat",
+            footer: "Yeni bir temp token için create yeniden çağrılır; eski örnek ve okunan hesap bırakılır. "
+                + "create başarılı olunca getAccount kendiliğinden çağrılır."
         ) {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Ortam (environment)").font(.caption).foregroundStyle(.secondary)
                 Picker("Ortam", selection: $state.environment) {
-                    ForEach(PaywallEnvironment.allCases, id: \.self) { Text($0.rawValue.uppercased()).tag($0) }
+                    ForEach([PaywallEnvironment.dev, .test, .prod], id: \.self) { Text($0.rawValue.uppercased()).tag($0) }
                 }
                 .pickerStyle(.segmented)
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("Access token").font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        if !locked {
-                            Button {
-                                if let text = UIPasteboard.general.string { state.accessToken = text.trimmingCharacters(in: .whitespacesAndNewlines) }
-                            } label: {
-                                Label("Yapıştır", systemImage: "doc.on.clipboard").font(.caption)
-                            }
-                        }
-                    }
-                    TextField("Token'ı buraya yapıştır", text: $state.accessToken, axis: .vertical)
-                        .lineLimit(1...3)
-                        .font(.system(.footnote, design: .monospaced))
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .padding(.vertical, 10)
-                        .inputBackground()
-                }
-                Toggle(isOn: $state.includeMasterpassSession) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Masterpass session'ı dahil et").font(.subheadline)
-                        Hint(text: "Telefon ve userId token'dan otomatik dolar.")
-                    }
-                }
             }
-            .disabled(locked)
-
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Dil (language)").font(.caption).foregroundStyle(.secondary)
+                Picker("Dil", selection: $state.language) {
+                    ForEach([PaywallLanguage.tr, .en], id: \.self) { Text($0.rawValue.uppercased()).tag($0) }
+                }
+                .pickerStyle(.segmented)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                PasteField(label: "Temp token", text: $state.tempToken, placeholder: "Token'ı buraya yapıştır", multiline: true)
+                Hint(text: "Sunucunuzun temptoken/sdk (IncludeMasterpassSession: true) ile aldığı Body.Token")
+            }
             ActionRow(
-                function: "PaywallSdk.initPaywallSdk",
-                label: locked ? "SDK başlatıldı" : "Token'ı doğrular, session'ı başlatır",
-                action: sdkInit,
-                enabled: !state.accessToken.isBlankText && !locked
-            ) { state.initPaywallSdk() }
-
-            if state.sessionId != nil && (providerInit.hasResult || providerInit.loading) && !providerInit.success {
-                ActionRow(
-                    function: "PaywallSdk.providers.masterpass.initialize",
-                    label: "Masterpass'ı tekrar başlat",
-                    action: providerInit,
-                    prominent: false
-                ) { state.initMasterpassProvider() }
-            } else if providerInit.success {
-                Label("PaywallSdk.providers.masterpass.initialize başarılı", systemImage: StatusKind.success.icon)
-                    .font(.footnote)
-                    .foregroundStyle(.green)
-            }
+                function: "PaywallSdk.create",
+                label: "Temp token'ı doğrular, SDK'yı hazırlar",
+                action: state.create,
+                enabled: !state.tempToken.isBlankText
+            ) { state.createSdk() }
         }
     }
 }
 
-// MARK: - 2) Account / cards
+// MARK: - B) account and cards
 
 private struct AccountSection: View {
     @ObservedObject var state: HarnessState
-    @ObservedObject var cardList: ActionState
-    @ObservedObject var cardDelete: ActionState
+    @ObservedObject var removeCard: ActionState
+
+    private var ready: Bool { state.sdk != nil }
 
     var body: some View {
         FormSection(
-            title: "2 · Hesap ve kartlar",
-            footer: state.isProviderAndSessionReady ? nil : "Önce 1. adımda PaywallSdk.initPaywallSdk çağır."
+            title: "B · Hesap ve kartlar",
+            footer: ready ? nil : "Önce A bölümünde PaywallSdk.create çağır."
         ) {
-            HStack(spacing: 10) {
-                Field(label: "Telefon (accountKey)", text: $state.userPhone, keyboard: .phonePad)
-                Field(label: "User ID", text: $state.userId)
+            ActionRow(
+                function: "sdk.masterpass.getAccount()",
+                label: "Hesap durumunu ve kartları okur",
+                action: state.getAccount,
+                enabled: ready
+            ) { state.refreshAccount() }
+
+            if let accountState = state.accountState {
+                HStack {
+                    Text("Hesap durumu").font(.subheadline)
+                    Spacer()
+                    Text(accountState.wireValue).font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                }
+            }
+
+            if !state.cards.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Hint(text: "Kartlar (\(state.cards.count)) · seçili kart kayıtlı kartla ödemede kullanılır")
+                    VStack(spacing: 0) {
+                        ForEach(state.cards, id: \.alias) { card in
+                            CardListRow(
+                                card: card,
+                                selected: state.selectedAlias == card.alias,
+                                removing: removeCard.loading,
+                                select: { state.selectedAlias = card.alias },
+                                remove: { state.confirmRemove(card) }
+                            )
+                            if card.alias != state.cards.last?.alias { Divider().padding(.leading, 48) }
+                        }
+                    }
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.surfaceVariant))
+                }
+            }
+
+            if removeCard.hasResult || removeCard.loading {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        if removeCard.loading { ProgressView().controlSize(.small) }
+                        Text("sdk.masterpass.removeCard").font(.system(.footnote, design: .monospaced).weight(.semibold))
+                    }
+                    ResultView(action: removeCard)
+                }
             }
 
             ActionRow(
-                function: "PaywallSdk.providers.masterpass.getCardList",
-                label: "Kayıtlı kartları getirir (Account Access)",
-                action: cardList,
-                enabled: state.isProviderAndSessionReady
-            ) { state.accountAccess() }
-
-            if !state.cards.isEmpty {
-                VStack(spacing: 0) {
-                    ForEach(state.cards) { card in
-                        CardListRow(card: card, deleting: cardDelete.loading) { state.cardToDelete = card }
-                        if card != state.cards.last { Divider().padding(.leading, 44) }
-                    }
-                }
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.surfaceVariant))
-            }
-
-            ResultView(action: cardDelete)
-
-            Collapsible(title: "Merchant link", summary: "linkMerchant", systemImage: "link") {
-                Hint(text: "Kart listesi \"hesap bu merchant'a bağlı değil\" derse kullanılır; OTP isteyebilir.")
-                ActionRow(
-                    function: "PaywallSdk.providers.masterpass.linkMerchant",
-                    label: "Hesabı bu merchant'a bağlar",
-                    action: state.merchantLink,
-                    enabled: state.isProviderAndSessionReady,
-                    prominent: false
-                ) { state.merchantLinkAction() }
-            }
+                function: "sdk.masterpass.link()",
+                label: "Hesabı bu üye işyerine bağlar",
+                action: state.link,
+                enabled: ready
+            ) { state.linkAccount() }
+            Hint(text: "link() Masterpass kodu (MASTERPASS) ister. Hesap zaten bu kullanıcıya bağlıysa completed, başka bir üyeliğe bağlıysa ACCOUNT_LINKED_TO_OTHER_USER döner.")
         }
     }
 }
 
 private struct CardListRow: View {
-    let card: CardRow
-    let deleting: Bool
-    let delete: () -> Void
+    let card: MasterpassCard
+    let selected: Bool
+    let removing: Bool
+    let select: () -> Void
+    let remove: () -> Void
+
+    private var details: String {
+        var parts = [card.maskedNumber, card.type]
+        if card.isDefault { parts.append("varsayılan") }
+        if card.isExpired { parts.append("süresi dolmuş") }
+        return parts.joined(separator: " · ")
+    }
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: "creditcard.fill").foregroundStyle(Theme.primary).frame(width: 22)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(card.alias).font(.subheadline.weight(.semibold))
-                    if card.isDefault {
-                        Text("Varsayılan")
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(Theme.primaryContainer))
+            Button(action: select) {
+                HStack(spacing: 12) {
+                    RadioMark(selected: selected).frame(width: 24)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(card.alias).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                        Text(details).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
                     }
+                    Spacer(minLength: 0)
                 }
-                Text(card.masked).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+                .contentShape(Rectangle())
             }
-            Spacer()
-            Button(role: .destructive, action: delete) {
-                Label("deleteCard", systemImage: "trash").font(.system(.caption, design: .monospaced))
+            .buttonStyle(.plain)
+            Button(role: .destructive, action: remove) {
+                Label("removeCard", systemImage: "trash").font(.system(.caption, design: .monospaced))
             }
             .buttonStyle(.borderless)
-            .disabled(deleting)
+            .disabled(removing)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
     }
 }
 
-// MARK: - 3) Payment
+// MARK: - New card
 
-private enum PayMode: Hashable { case registered, newCard }
-
-private struct PaymentSection: View {
+private struct NewCardSection: View {
     @ObservedObject var state: HarnessState
     @ObservedObject var cardNumber: PaywallCardNumberState
     @ObservedObject var cvv: PaywallSecureTextState
     @ObservedObject var terms: PaywallTermsState
-    @State private var mode: PayMode = .registered
 
     var body: some View {
         FormSection(
-            title: "3 · Ödeme",
-            footer: state.isProviderAndSessionReady ? nil : "Ödeme için önce PaywallSdk.initPaywallSdk çağır."
+            title: "Yeni kart",
+            footer: "addCard ve pay(.new) için ortak. Test aracı alanları kontrol etmez; geçersiz değerde SDK'nın kendi "
+                + "kontrolü (INVALID_CARD_NUMBER, INVALID_EXPIRY_DATE...) görünür."
         ) {
-            amountRow
-            Divider()
-            OrderDetails(state: state)
-            Divider()
-            Picker("Ödeme yöntemi", selection: $mode) {
-                Text("Kayıtlı kart").tag(PayMode.registered)
-                Text("Yeni kart").tag(PayMode.newCard)
+            SecureFieldFrame(
+                label: "Kart numarası (PaywallCardNumberField)",
+                info: "BIN \(cardNumber.bin ?? "-") · \(cardNumber.digitCount) hane · \(cardNumber.isValid ? "geçerli" : "geçersiz")"
+            ) {
+                PaywallCardNumberFieldView(state: cardNumber, placeholder: "0000 0000 0000 0000", configure: plainSecureField)
             }
-            .pickerStyle(.segmented)
-
-            switch mode {
-            case .registered: registeredCard
-            case .newCard: newCard
+            Field(label: "Kart üzerindeki isim (holderName)", text: $state.holderName)
+            HStack(alignment: .top, spacing: 10) {
+                Field(label: "Ay (expMonth)", text: limited($state.expMonth, 2), placeholder: "AA", keyboard: .numberPad)
+                Field(label: "Yıl (expYear)", text: limited($state.expYear, 4), placeholder: "YYYY", keyboard: .numberPad)
             }
-
-            if let threeD = state.threeD {
-                VStack(alignment: .leading, spacing: 8) {
-                    Label("3D Secure bekleniyor", systemImage: "lock.shield").font(.subheadline.weight(.semibold))
-                    Text(threeD.url.absoluteString)
-                        .font(.system(.caption2, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .textSelection(.enabled)
-                    Button("3D sayfasını aç") { state.threeDOpen = threeD }.buttonStyle(PaywallButtonStyle())
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.orange.opacity(0.1)))
-            }
-        }
-    }
-
-    private var amountRow: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Tutar").font(.caption).foregroundStyle(.secondary)
-            HStack(spacing: 10) {
-                TextField("0.00", text: $state.paymentAmount)
-                    .keyboardType(.decimalPad)
-                    .font(.title3.weight(.semibold))
-                    .inputBackground()
-                if state.paymentAmount != formatted(state.productTotal) {
-                    Button { state.updatePaymentAmountFromProducts() } label: {
-                        Label("Ürün toplamı: \(formatted(state.productTotal))", systemImage: "arrow.down.circle")
-                            .font(.caption)
-                    }
-                    .buttonStyle(PaywallButtonStyle(prominent: false))
-                }
-            }
-        }
-    }
-
-    @ViewBuilder private var registeredCard: some View {
-        if state.cards.isEmpty {
-            Hint(text: "Kayıtlı kart yok. 2. adımda getCardList ile listeyi al ya da \"Yeni kart\" ile öde.")
-        } else {
-            HStack {
-                Text("Kart").font(.subheadline)
-                Spacer()
-                Picker("Kart", selection: $state.selectedCardAlias) {
-                    Text("Kart seç").tag(String?.none)
-                    ForEach(state.cards) { card in Text("\(card.alias) · \(card.masked)").tag(Optional(card.alias)) }
-                }
-                .pickerStyle(.menu)
-            }
-            .padding(.horizontal, 12)
-            .frame(minHeight: 44)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.surfaceVariant))
-        }
-        ActionRow(
-            function: "PaywallSdk.payment.initPayment (.registeredCard)",
-            label: "Seçili kayıtlı kartla öder",
-            action: state.registeredPayment,
-            enabled: state.isProviderAndSessionReady && state.selectedCard != nil
-        ) { state.payWithRegisteredCard() }
-    }
-
-    @ViewBuilder private var newCard: some View {
-        SecureFieldFrame(
-            label: "Kart numarası",
-            info: cardNumber.digitCount == 0
-                ? nil
-                : "\(cardNumber.digitCount) hane · BIN \(cardNumber.bin ?? "-") · \(cardNumber.isValid ? "geçerli ✓" : "geçersiz")"
-        ) {
-            PaywallCardNumberFieldView(state: cardNumber, placeholder: "0000 0000 0000 0000", configure: plainSecureField)
-        }
-        Field(label: "Kart sahibi", text: $state.cardHolderName)
-        HStack(alignment: .top, spacing: 10) {
-            Field(label: "Ay", text: twoDigits($state.expiryMonth), placeholder: "AA", keyboard: .numberPad)
-            Field(label: "Yıl", text: twoDigits($state.expiryYear), placeholder: "YY", keyboard: .numberPad)
-            SecureFieldFrame(label: "CVV") {
+            SecureFieldFrame(label: "CVV (PaywallCvvField)", info: "\(cvv.digitCount) hane") {
                 PaywallSecureTextFieldView(state: cvv, placeholder: "•••", configure: plainSecureField)
             }
-        }
-        Field(label: "Kart adı (alias)", text: $state.cardAlias)
-        PaywallTermsCheckBoxView(state: terms).frame(minHeight: 32)
-        Toggle(isOn: $state.saveCardOnPayment) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Kartımı kaydet ve öde").font(.subheadline)
-                Hint(text: "İşaretliyse kart kaydı ve ödeme tek seferde yapılır: payment.registerAndPurchase")
+            VStack(alignment: .leading, spacing: 4) {
+                Field(label: "Kart adı (alias)", text: $state.cardAlias)
+                Hint(text: "addCard ve kartı kaydederek ödeme için")
             }
+            PaywallTermsCheckBoxView(state: terms).frame(minHeight: 32)
+            ActionRow(
+                function: "sdk.masterpass.addCard",
+                label: "Kartı hesaba ekler; banka kodu (BANK) istenir",
+                action: state.addCard,
+                enabled: state.sdk != nil
+            ) { state.addNewCard() }
+            Hint(text: "Kart eklenince kart listesi kendiliğinden yenilenir.")
         }
-        ActionRow(
-            function: state.saveCardOnPayment ? "PaywallSdk.payment.registerAndPurchase" : "PaywallSdk.payment.initPayment (.manualCard)",
-            label: state.saveCardOnPayment ? "Kartı kaydeder ve öder" : "Yeni kartla öder (kaydetmeden)",
-            action: state.manualPayment,
-            enabled: state.isProviderAndSessionReady
-        ) { state.payWithManualCard() }
-        ActionRow(
-            function: "PaywallSdk.providers.masterpass.addCard",
-            label: "Sadece kartı kaydeder",
-            action: state.addCard,
-            enabled: state.isProviderAndSessionReady,
-            prominent: false
-        ) { state.addCardToMasterpass() }
     }
 
-    private func twoDigits(_ binding: Binding<String>) -> Binding<String> {
-        Binding(get: { binding.wrappedValue }, set: { binding.wrappedValue = String($0.prefix(2)) })
+    private func limited(_ binding: Binding<String>, _ length: Int) -> Binding<String> {
+        Binding(get: { binding.wrappedValue }, set: { binding.wrappedValue = String($0.prefix(length)) })
     }
 }
 
-/// Customer, products and redirect URLs: prefilled, so collapsed by default.
+// MARK: - C) payment
+
+private struct PaymentSection: View {
+    @ObservedObject var state: HarnessState
+
+    private var sourceHint: String {
+        switch state.paySource {
+        case .saved:
+            return ".saved(alias: \"\(state.selectedAlias)\"): B bölümünde seçili kart. BIN ve maskeli numarayı SDK kart listesinden alır."
+        case .new:
+            return ".new(card:): Yeni kart bölümündeki kart, kaydedilmez."
+        case .save:
+            return ".new(card:save: CardSave(alias:termsConsent:)): Masterpass kartı ödemeyle kaydeder (registerAndPurchase); "
+                + "banka kodu istenir. Kart adı ve koşul onayı gerekir."
+        }
+    }
+
+    var body: some View {
+        FormSection(
+            title: "C · Ödeme",
+            footer: state.sdk == nil ? "Ödeme için önce A bölümünde PaywallSdk.create çağır." : nil
+        ) {
+            Label(
+                "Paywall v2 servisleri (intent, ödeme başlatma ve bildirimi) yayına alınana kadar bu çağrılar Paywall hatası "
+                    + "(PAYWALL_ERROR, INVALID_RESPONSE...) dönebilir.",
+                systemImage: "info.circle"
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 4) {
+                PasteField(label: "Intent ID (MasterpassIntentId)", text: $state.intentId, placeholder: "Sunucunun açtığı intent ID")
+                Hint(text: "Sunucunuzun masterpass/v2/intent ile açtığı intent. Tutar, taksit ve sipariş kodu buradan gelir. "
+                    + "Bir intent ile bir ödeme denemesi yapılır.")
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Ödeme kaynağı (source)").font(.caption).foregroundStyle(.secondary)
+                VStack(spacing: 0) {
+                    ForEach(PaySource.allCases) { source in
+                        Button { state.paySource = source } label: {
+                            HStack(spacing: 12) {
+                                RadioMark(selected: state.paySource == source).frame(width: 24)
+                                Text(source.title).font(.subheadline).foregroundStyle(.primary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        if source != PaySource.allCases.last { Divider().padding(.leading, 48) }
+                    }
+                }
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.surfaceVariant))
+                Hint(text: sourceHint)
+            }
+
+            OrderDetails(state: state)
+
+            ActionRow(
+                function: "sdk.masterpass.pay",
+                label: "Ödemeyi başlatır; son adım ready_to_commit",
+                action: state.pay,
+                enabled: state.sdk != nil
+            ) { state.startPayment() }
+
+            if let threeD = state.threeD {
+                Callout(title: "redirect_3d", systemImage: "lock.shield", kind: .action) {
+                    Mono(text: threeD.url)
+                    HStack(spacing: 8) {
+                        CompactButton(title: "redirect(from:)", systemImage: "safari") { state.openThreeD() }
+                        CopyButton(title: "Adresi kopyala", text: threeD.url)
+                    }
+                    Hint(text: "Sonuç uygulamaya gelmez: banka ödeyiciyi dönüş adresine gönderir. Bankaya gitmeden önce aşağıdaki "
+                        + "commit değerlerini sunucunuza kaydedin; sunucunuz dönüş adresinde bu değerlerle commit eder.")
+                    CommitBox(commit: threeD.commit)
+                }
+            }
+            if let commit = state.readyToCommit {
+                Callout(title: "ready_to_commit: sunucu commit etmeli", systemImage: "checkmark.seal", kind: .success) {
+                    Hint(text: "Para çekilmedi. Sunucunuz bu çağrıyı yapınca çekilir:")
+                    CommitBox(commit: commit)
+                }
+            }
+        }
+    }
+}
+
+/// Order details `pay` sends to Paywall; in a real app the merchant server hands them over with the intent ID.
 private struct OrderDetails: View {
     @ObservedObject var state: HarnessState
 
-    private var customerMissing: Bool {
-        state.customerFullName.isBlankText || state.customerEmail.isBlankText || state.customerIdentityNumber.isBlankText
+    private var total: String { formatted(state.productTotal) }
+
+    private var customerSummary: String {
+        state.customerName.nonBlank ?? state.customerEmail.nonBlank ?? state.customerPhone.nonBlank ?? "isteğe bağlı"
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            Text("Sipariş bilgileri (PayParams)").font(.subheadline.weight(.semibold))
+            Hint(text: "Gerçek uygulamada bunları sunucunuz intent ID ile birlikte verir; uygulama kendisi oluşturmaz.")
             Collapsible(
-                title: "Müşteri",
-                summary: customerMissing ? "Eksik bilgi" : state.customerFullName,
-                systemImage: "person"
+                title: "Dönüş adresleri",
+                summary: URL(string: state.successUrl)?.host ?? "successUrl / failUrl",
+                systemImage: "arrow.uturn.backward"
             ) {
-                Field(label: "Ad soyad *", text: $state.customerFullName)
-                Field(label: "E-posta *", text: $state.customerEmail, keyboard: .emailAddress)
-                HStack(alignment: .top, spacing: 10) {
-                    Field(label: "TC kimlik no *", text: $state.customerIdentityNumber, keyboard: .numberPad)
-                    Field(label: "Telefon", text: $state.customerPhone, keyboard: .phonePad)
-                }
-                Hint(text: "* Her ödeme isteğinde gönderilir; telefon isteğe bağlı.")
+                Field(label: "Başarılı (successUrl)", text: $state.successUrl, keyboard: .URL)
+                Field(label: "Başarısız (failUrl)", text: $state.failUrl, keyboard: .URL)
             }
-            Collapsible(
-                title: "Ürünler",
-                summary: "\(state.products.count) ürün · \(formatted(state.productTotal))",
-                systemImage: "cart"
-            ) {
-                ForEach(state.products) { product in
-                    ProductRowView(product: product, canRemove: state.products.count > 1) { state.removeProduct(product) }
+            Collapsible(title: "Ürünler (products)", summary: "\(state.products.count) ürün · \(total)", systemImage: "cart") {
+                Hint(text: "Her satır bir Product: productId, productName, productAmount (0'dan büyük).")
+                ForEach($state.products) { $product in
+                    ProductRowView(product: $product, canRemove: state.products.count > 1) { state.removeProduct(product.id) }
                 }
-                Button { state.addProduct() } label: { Label("Ürün ekle", systemImage: "plus") }
-                    .font(.subheadline)
+                HStack(spacing: 10) {
+                    CompactButton(title: "Ürün ekle", systemImage: "plus") { state.addProduct() }
+                    Spacer()
+                }
             }
-            Collapsible(title: "Yönlendirme adresleri", summary: "3D dönüşü", systemImage: "arrow.uturn.backward") {
-                Field(label: "Success URL", text: $state.successUrl, keyboard: .URL)
-                Field(label: "Fail URL", text: $state.failUrl, keyboard: .URL)
+            Text("Toplam: \(total) · intent tutarına eşit olmalı").font(.caption.weight(.semibold))
+            Collapsible(title: "Müşteri (customer)", summary: customerSummary, systemImage: "person") {
+                Field(label: "Ad soyad (fullName)", text: $state.customerName)
+                Field(label: "E-posta (email)", text: $state.customerEmail, keyboard: .emailAddress)
+                Field(label: "Telefon (phone)", text: $state.customerPhone, keyboard: .phonePad)
+                Hint(text: "İsteğe bağlı. Boş bırakılan alanları Paywall doldurur; hepsi boşsa customer gönderilmez.")
             }
         }
     }
 }
 
 private struct ProductRowView: View {
-    @ObservedObject var product: ProductRow
+    @Binding var product: ProductInput
     let canRemove: Bool
     let remove: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 10) {
-                Field(label: "Kod", text: $product.code)
-                Field(label: "Ad", text: $product.name)
+                Field(label: "ID", text: $product.productId)
+                Field(label: "Ad", text: $product.productName)
             }
-            HStack(alignment: .top, spacing: 10) {
-                Field(label: "Adet", text: $product.quantity, keyboard: .numberPad)
-                Field(label: "Fiyat", text: $product.price, keyboard: .decimalPad)
-                Field(label: "KDV %", text: $product.vatRate, keyboard: .numberPad)
-            }
-            HStack {
-                Text("Satır toplamı: \(formatted(product.total))").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                if canRemove {
-                    Button("Kaldır", role: .destructive, action: remove).font(.caption)
-                }
+            HStack(alignment: .bottom, spacing: 10) {
+                Field(label: "Tutar", text: $product.productAmount, keyboard: .decimalPad)
+                Button("Sil", role: .destructive, action: remove)
+                    .font(.subheadline)
+                    .frame(minHeight: 44)
+                    .disabled(!canRemove)
             }
         }
         .padding(12)
@@ -459,19 +434,14 @@ private struct ProductRowView: View {
     }
 }
 
-// MARK: - OTP
-
-private struct OtpSection: View {
-    @ObservedObject var action: ActionState
+/// The commit body the merchant server sends, with a copy button.
+private struct CommitBox: View {
+    let commit: CommitParams
 
     var body: some View {
-        if action.hasResult || action.loading {
-            FormSection(title: "Son OTP doğrulaması") {
-                if action.loading {
-                    HStack(spacing: 8) { ProgressView(); Text("Doğrulanıyor…").font(.footnote) }
-                }
-                ResultView(action: action)
-            }
+        VStack(alignment: .leading, spacing: 8) {
+            Mono(text: CodeSamples.commit(commit))
+            CopyButton(title: "Commit gövdesini kopyala", text: CodeSamples.commitBody(commit))
         }
     }
 }
